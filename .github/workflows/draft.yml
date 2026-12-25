@@ -6,6 +6,7 @@
 # the draft as a string, never as files, and is checked there without AI. If the prompt is injected, the worst case is
 # one bad line in a draft a person reads before publishing.
 # PRs from forks get no entry: their runs have no secrets, so the notes job is skipped for them.
+# vars.LIGHT_RUNNER is the caller's variable: see "Which runner" in the README.
 name: Draft release notes
 
 on:
@@ -30,7 +31,7 @@ permissions: {}
 jobs:
   notes:
     if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -102,7 +103,7 @@ jobs:
 
   publish:
     needs: notes
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 5
     # This job reads the draft body, adds one entry and writes the whole body back, so it shares one queue with
     # publish.yml and with any release job a repository still has of its own. Only this short job is serialized; the

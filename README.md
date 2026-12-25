@@ -47,6 +47,19 @@ jobs:
 version and how many parts versions have: `0.1.0` for tags without a prefix, `v0.1.0.0` for a fork that tracks an
 upstream X.Y.Z plus its own build number.
 
+### Which runner
+
+The jobs run on `ubuntu-latest`. To run them on a runner of your own, set the variable `LIGHT_RUNNER` in the calling
+repository to its labels, as JSON. Delete the variable to go back.
+
+```
+gh variable set LIGHT_RUNNER --body '["self-hosted","my-box"]'
+```
+
+The runner needs `git`, `gh`, `python3`, `curl` and `unzip`. Only do this in a private repository whose contributors you
+trust: a runner that keeps its files between jobs also runs their code, and these jobs hold the Claude token and a token
+that can edit releases.
+
 ### Files, builds and checks
 
 Keep the repository's own jobs, and call `publish.yml` after them. Files travel as artifacts of the same run, and need
