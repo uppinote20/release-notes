@@ -342,7 +342,7 @@ class EveryOrder(unittest.TestCase):
 class Prompt(unittest.TestCase):
     def test_one_track_has_no_track_line(self):
         text = rn.prompt(12, ONE, "")
-        self.assertIn("gh pr diff 12", text)
+        self.assertIn(".release-notes/pr.diff", text)
         self.assertIn("(#12)", text)
         self.assertNotIn("TRACK", text)
 
@@ -400,8 +400,7 @@ class CommandLine(unittest.TestCase):
     PR = {"PR_NUMBER": "7", "PR_TITLE": "fix: $(touch pwned)", "MERGE_SHA": "abc", "TRACKS": "v0.1.0"}
 
     def test_draft(self):
-        (self.dir / "release-entry.md").write_text(entry())
-        _, log = self.run_cli("draft", **self.PR)
+        _, log = self.run_cli("draft", ENTRY=entry(), **self.PR)
         self.assertFalse((self.dir / "pwned").exists())
         args, payload = log[-1]
         self.assertEqual(args, ["api", "-X", "POST", "repos/o/r/releases", "--input", "-"])
@@ -411,13 +410,12 @@ class CommandLine(unittest.TestCase):
             if "compare" not in a[-1] and any("tags" in x or "releases" in x for x in a):
                 self.assertIn("--paginate", a)
 
-    def test_draft_stops_on_a_bad_or_missing_entry_before_any_write(self):
-        out, log = self.run_cli("draft", rc=1, **self.PR)
-        self.assertIn("release-entry.md", out)
-        (self.dir / "release-entry.md").write_text("CATEGORY: Bug Fixes\n::error::x")
-        out, log = self.run_cli("draft", rc=1, **self.PR)
-        self.assertEqual(log, [])
-        self.assertTrue(out.startswith("::error::"))
+    def test_draft_stops_on_a_bad_or_empty_entry_before_any_call(self):
+        for text in ("", "CATEGORY: Bug Fixes\n::error::x"):  # GitHub empties an output that holds a secret
+            out, log = self.run_cli("draft", rc=1, ENTRY=text, **self.PR)
+            self.assertIn("release-entry.md", out)
+            self.assertEqual(log, [])
+            self.assertTrue(out.startswith("::error::"))
 
     def test_publish(self):
         (self.dir / "assets" / "sub").mkdir(parents=True)
@@ -433,9 +431,8 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(log, [])
 
     def test_a_failed_read_is_not_an_empty_list(self):
-        (self.dir / "release-entry.md").write_text(entry())
         for what in ("/tags", "releases?", "/compare/"):
-            out, _ = self.run_cli("draft", rc=1, FAKE_FAIL=what, **self.PR)
+            out, _ = self.run_cli("draft", rc=1, FAKE_FAIL=what, ENTRY=entry(), **self.PR)
             self.assertIn("HTTP 500", out)
         self.assertNotIn("POST", (self.dir / "log").read_text())
 
@@ -444,7 +441,7 @@ class CommandLine(unittest.TestCase):
         self.run_cli("prompt", PR_NUMBER="7", TRACKS="v0.1.0", TRACK_GUIDE="", GITHUB_OUTPUT=str(out))
         first, *body, last = out.read_text().splitlines()
         self.assertEqual(first, f"text<<{last}")
-        self.assertIn("gh pr diff 7", "\n".join(body))
+        self.assertIn("(#7)", "\n".join(body))
 
 
 if __name__ == "__main__":

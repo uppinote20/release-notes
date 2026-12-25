@@ -2,7 +2,7 @@
 """Release notes: put a merged PR's entry into a draft release, and publish the draft a pushed tag belongs to.
 
   release_notes.py prompt    print the instructions for the Claude job (to $GITHUB_OUTPUT as `text`)
-  release_notes.py draft     check release-entry.md and add it to the draft of the next release
+  release_notes.py draft     check the entry Claude wrote and add it to the draft of the next release
   release_notes.py publish   publish the draft of the pushed tag
 
 All input comes from environment variables, set by .github/workflows/draft.yml and publish.yml.
@@ -21,6 +21,7 @@ from dataclasses import dataclass
 
 CATEGORIES = ["New Features", "Bug Fixes", "Refactoring", "Performance", "Testing", "Documentation", "Maintenance"]
 ENTRY_FILE = "release-entry.md"
+PR_FILE, DIFF_FILE = ".release-notes/pr.md", ".release-notes/pr.diff"  # written by draft.yml before Claude starts
 Version = tuple[int, ...]
 
 
@@ -325,8 +326,9 @@ starting with its own TRACK line and describing only that track's side of the ch
 """ if several else ""
     return f"""PR #{pr} has been merged. Write its release note entry.
 
-1. Run `gh pr view {pr} --json title,body,files` to understand the PR.
-2. Run `gh pr diff {pr}` to see the actual code changes.
+1. Read `{PR_FILE}` (title, description and changed files) to understand the PR.
+2. Read `{DIFF_FILE}` to see the actual code changes. If it is long, read the parts that matter; skip lock files and
+   generated code. The rest of the repository, as it is after the merge, is in the current directory.
 3. Use the Write tool to create `{ENTRY_FILE}` in the current directory, in exactly this format:
 
 ```
@@ -338,7 +340,7 @@ starting with its own TRACK line and describing only that track's side of the ch
 
 - After the category line comes exactly one `- ` summary line ending with the PR reference.
 - Add 2-4 `  - ` sub-bullets only if the change is significant. No other lines.
-- Write that one file only. Do not run any command that changes anything.
+- Write that one file only.
 {how_many}
 ## Rules
 - Write in English
@@ -368,11 +370,8 @@ def main(argv: list[str]) -> None:
                 f.write(f"text<<{end}\n{text}\n{end}\n")
         case ["draft"]:
             tracks, pr = parse_tracks(env["TRACKS"]), int(env["PR_NUMBER"])
-            try:
-                text = pathlib.Path(ENTRY_FILE).read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as e:
-                raise Stop(f"cannot read {ENTRY_FILE}: {e}")
-            draft(GitHub(env["GH_REPO"]), pr, env["PR_TITLE"], env["MERGE_SHA"], tracks, parse_entries(text, tracks, pr))
+            entries = parse_entries(env["ENTRY"], tracks, pr)
+            draft(GitHub(env["GH_REPO"]), pr, env["PR_TITLE"], env["MERGE_SHA"], tracks, entries)
         case ["publish"]:
             folder = env.get("ASSETS", "")
             files = sorted(p for p in pathlib.Path(folder).rglob("*") if p.is_file()) if folder else []

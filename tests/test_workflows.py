@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import pathlib
 import re
+import shlex
 import unittest
 
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-FILES = {p.stem: p.read_text() for p in (ROOT / ".github/workflows").glob("*.yml")}
+# claude.yml and claude-code-review.yml are installed from a template of their own.
+FILES = {name: (ROOT / f".github/workflows/{name}.yml").read_text() for name in ("draft", "publish", "release-drafter", "release", "ci")}
 FLOWS = {name: yaml.safe_load(text) for name, text in FILES.items()}
 QUEUE = {"group": "release-drafter-publish", "queue": "max"}
 SHARED = ("draft", "publish")
@@ -41,6 +43,22 @@ class Shared(unittest.TestCase):
         self.assertNotIn("CLAUDE", FILES["publish"])
         self.assertTrue(on(FLOWS["draft"])["workflow_call"]["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["required"])
 
+    def test_claude_can_only_read_and_write_the_entry(self):
+        step = next(s for s in FLOWS["draft"]["jobs"]["notes"]["steps"] if "claude-code-action" in s.get("uses", ""))
+        args = shlex.split(step["with"]["claude_args"])
+        got = dict(zip(args[::2], args[1::2]))
+        self.assertEqual({k: got[k] for k in ("--permission-mode", "--tools", "--allowedTools", "--disallowedTools")}, {
+            "--permission-mode": "dontAsk", "--tools": "Read,Grep,Glob,Write",
+            "--allowedTools": "Read(./**),Edit(./release-entry.md)", "--disallowedTools": "Read(./.git/**)"})
+        self.assertEqual(step["with"]["github_token"], "${{ secrets.GITHUB_TOKEN }}")  # not the app's write token
+
+    def test_no_file_from_another_job_can_replace_the_scripts(self):
+        self.assertNotIn("artifact@", FILES["draft"])
+        steps = FLOWS["publish"]["jobs"]["publish"]["steps"]
+        self.assertIn("download-artifact@", steps[0]["uses"])
+        self.assertEqual(steps[0]["with"]["path"], "assets")
+        self.assertEqual(steps[1]["with"]["path"], ".release-notes")
+
     def test_scripts_come_from_the_workflows_own_commit(self):
         for name in SHARED:
             for job, spec in FLOWS[name]["jobs"].items():
@@ -69,7 +87,7 @@ class Everywhere(unittest.TestCase):
 
     def test_every_variable_the_script_reads_is_set(self):
         reads = {"prompt": {"PR_NUMBER", "TRACKS", "TRACK_GUIDE"},
-                 "draft": {"GH_TOKEN", "GH_REPO", "PR_NUMBER", "PR_TITLE", "MERGE_SHA", "TRACKS"},
+                 "draft": {"GH_TOKEN", "GH_REPO", "PR_NUMBER", "PR_TITLE", "MERGE_SHA", "TRACKS", "ENTRY"},
                  "publish": {"GH_TOKEN", "GH_REPO", "TAG", "LATEST", "GENERATE_NOTES", "ASSETS"}}
         found = {}
         for _, step in self.steps():
