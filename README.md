@@ -49,7 +49,8 @@ upstream X.Y.Z plus its own build number.
 
 ### Files, builds and checks
 
-Keep the repository's own jobs, and call `publish.yml` after them. Files travel as an artifact of the same run:
+Keep the repository's own jobs, and call `publish.yml` after them. Files travel as artifacts of the same run, and need
+different names, since a release holds one file per name:
 
 ```yaml
 jobs:
@@ -97,7 +98,11 @@ So the draft's name may be a wrong guess: tag `v2.0.0` publishes the draft `v1.7
 starts a new draft whichever job runs first.
 
 Before anything becomes public, the PRs listed in the draft are looked up: each must be in the tag, and not already in
-the tag below it when that one has no release yet. Otherwise the job fails and names them.
+a lower version that was tagged but never released. Otherwise the job fails and names them. A reference counts when it
+is in parentheses, `(#12)`; write "cherry-picked from #12" for a change the tag has under another commit.
+
+If a build fails for good, push the next `+build` of the same version, or delete the abandoned tag before you tag the
+next version: its draft then goes to that one.
 
 The job also fails, and prints the command that fixes it, when no draft or more than one fits. The usual case is a tag
 *below* the draft's name. Rename the draft right before you push such a tag:

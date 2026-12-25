@@ -17,7 +17,7 @@ import subprocess
 import sys
 import urllib.parse
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 CATEGORIES = ["New Features", "Bug Fixes", "Refactoring", "Performance", "Testing", "Documentation", "Maintenance"]
 ENTRY_FILE = "release-entry.md"
@@ -148,6 +148,12 @@ def noted_prs(body: str) -> list[int]:
     return [int(m[1]) for line in body.splitlines() if (m := re.fullmatch(r"- .*\(#(\d+)\)\s*", line))]
 
 
+def referenced_prs(body: str) -> list[int]:
+    """Every PR a top-level list line gives in parentheses, however a person has rewritten it: (#1, #50), (#50)."""
+    items = [line for line in body.splitlines() if re.match(r"[-*+] ", line)]
+    return sorted({int(n) for line in items for group in re.findall(r"\(([^()]*)\)", line) for n in re.findall(r"#(\d+)", group)})
+
+
 def has_entry(body: str, pr: int) -> bool:
     return pr in noted_prs(body)
 
@@ -156,7 +162,7 @@ def code_blocks(lines: list[str]) -> list[int]:
     """For each line, the number of the fenced code block it is in, or 0."""
     blocks, count, fence = [], 0, ""
     for line in lines:
-        m = re.match(r"\s*(`{3,}|~{3,})", line)
+        m = re.match(r"\s*(`{3,}(?=[^`]*$)|~{3,})", line)  # "```code```" on one line opens nothing
         if fence:
             blocks.append(count)
             if m and m[1].startswith(fence) and line.strip() == m[1]:
@@ -352,52 +358,72 @@ def publish(gh, tag: str, latest: bool, generate: bool, files: list[pathlib.Path
         say("notice", f"{tag} is already published")
         return
 
-    unreleased = set(tags) - {r.tag for r in releases if not r.draft}
-    below = next(reversed(tags[:tags.index(tag)]), None)  # the tag before this one
-    release = own_draft(track, tag, tags, [r for r in releases if r.draft])
+    below = next(reversed(tags[:tags.index(tag)]), None)  # the tag before this one, maybe an earlier build
+    published = {r.tag for r in releases if not r.draft}
+    release = own_draft(track, tag, tags, releases)
     if release:
         # The draft's name can be wrong in ways the rule cannot see: a PR may have merged between the last commit of
         # the release and its tag, the tag may be on another branch, or a person may have renamed the draft. What the
         # draft lists is the fact that matters, so check it before anything becomes public.
-        commits = {pr: sha for pr in noted_prs(release.body) if (sha := gh.merge_commit(pr))}
-        if early := [pr for pr, sha in commits.items() if below in unreleased and in_tag(gh, below, sha)]:
-            raise Stop(f"Draft {release.tag} would be published as {tag}, but it lists PRs that are already in {below}, "
-                       f"which has no release yet: {refs(early)}. Publish {below} first, then re-run this job.")
+        commits = {pr: sha for pr in referenced_prs(release.body) if (sha := gh.merge_commit(pr))}
+        # Another build of the same version is a retry, so it may well have the same PRs.
+        lower = next((t for t in reversed(tags) if track.version(t) < track.version(tag)), None)
+        if lower and lower not in published and (early := [pr for pr, sha in commits.items() if in_tag(gh, lower, sha)]):
+            raise Stop(f"Draft {release.tag} would be published as {tag}, but it lists PRs that are already in {lower}, "
+                       f"which has no release: {refs(early)}. Publish {lower} first, or delete that tag if it was "
+                       "abandoned. Then re-run this job.")
         if late := [pr for pr, sha in commits.items() if not in_tag(gh, tag, sha)]:
             raise Stop("\n".join([
                 f"Draft {release.tag} would be published as {tag}, but it lists PRs that are not in that tag: {refs(late)}.",
                 "If the draft is this release's, delete those entries from it and re-run this job. Then re-run those PRs'",
-                "release notes runs, which add them to the next draft."]))
-        if files:  # before the release is public, so nobody sees it without them
+                "release notes runs, which add them to the next draft. If the tag does have the change, under another",
+                f"commit, take the reference out of the parentheses: cherry-picked from #{late[0]}."]))
+        name = release.tag
+        if files:
+            # Under the tag's own name first: gh finds a release by its tag, and +14 can share the draft's name with
+            # a release that is already public. Then the files, before the release is public without them.
+            gh.update(release, tag_name=tag, name=tag)
+            release = replace(release, tag=tag)
             gh.upload(release, files)
         gh.update(release, tag_name=tag, name=tag, draft=False, make_latest=str(latest).lower())
-        print(f"Published draft {release.tag} as {tag}")
+        print(f"Published draft {name} as {tag}")
         return
     if not generate:
         raise Stop(f"There is no draft for {tag}, and this workflow is set not to generate notes")
+    shapes = {t.parts for name in published if (t := track_of(name)) and t.prefix == track.prefix}
+    if shapes and track.parts not in shapes:
+        raise Stop(f"No release so far has a version of {track.parts} parts, so {tag} looks like another project's tag")
     gh.create_generated(tag, below, latest, files)
     print(f"Created {tag} with generated notes (no draft found)")
 
 
-def own_draft(track: Track, tag: str, tags: list[str], drafts: list[Release]) -> Release | None:
+def own_draft(track: Track, tag: str, tags: list[str], releases: list[Release]) -> Release | None:
     """The one draft that belongs to the tag, or None when no draft waits at all. Anything else needs a person."""
     version, versions = track.version(tag), [track.version(t) for t in tags]
-    waiting = {r.tag: r for r in drafts if (t := track_of(r.tag)) and t.prefix == track.prefix}
+    released = {track.version(r.tag) for r in releases if not r.draft}
+    waiting = {r.tag: r for r in releases if r.draft and (t := track_of(r.tag)) and t.prefix == track.prefix}
     owners = {name: owner(v, versions) for name in waiting if (v := track.version(name))}
+    # Drafts of other tags that have no release: their job is still to come, or it failed for good.
+    held = {name: o for name, o in owners.items() if o and o != version and o not in released}
     own = [name for name, o in owners.items() if o == version]
     own = [name for name in own if track.version(name) == version] or own
     if len(own) == 1:
+        for name in (n for n, o in held.items() if o < version):
+            say("warning", f"Draft {name} still waits for tag {track.name(held[name])}. If that tag was abandoned, its notes are "
+                           f"missing from {tag}: move them by hand, then delete the draft and the tag")
         return waiting[own[0]]
     if not waiting:
         return None
-    free = own or [name for name, o in owners.items() if o is None]
     message = [f"No single draft belongs to {tag}, and guessing could publish another release's notes.",
-               "Drafts: " + ", ".join(f"{d} (belongs to {track.name(o)})" if (o := owners.get(d)) else d for d in waiting) + "."]
-    if free:
-        name = track.name(version)
+               f"Drafts: {', '.join(waiting)}."]
+    if free := own or [name for name, o in owners.items() if name not in held]:
         message += ["If one of these holds this release's notes, rename it and re-run this job:",
-                    *(f"  gh release edit {d} --tag {name} --title {name}" for d in free)]
-    raise Stop("\n".join([*message, f"If {tag} has no notes of its own, create its release by hand."]))
+                    *(f"  gh release edit {d} --tag {track.name(version)} --title {track.name(version)}" for d in free)]
+    if held:
+        message += ["Some of them wait for a tag that has no release yet. Publish that one first, or delete the tag if it was "
+                    "abandoned: " + ", ".join(sorted({track.name(o) for o in held.values()})) + ". Then re-run this job."]
+    message += [f"If {tag} has no notes of its own, create its release by hand. Delete a draft nobody needs."]
+    raise Stop("\n".join(message))
 
 
 # --- What the Claude job is told ---

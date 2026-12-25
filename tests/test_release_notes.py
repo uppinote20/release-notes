@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import collections
+import contextlib
+import io
 import itertools
 import json
 import os
@@ -188,6 +190,10 @@ class Body(unittest.TestCase):
         block = "```diff\n- old\n### Bug Fixes\n+ new\n```"
         self.assertEqual(rn.insert_entry(f"### New Features\n- a (#1)\n\n{block}\n", self.E),
                          f"### New Features\n- a (#1)\n- Add (#7)\n  - detail\n\n{block}\n")
+        self.assertEqual(rn.insert_entry(f"### New Features\n- a (#1)\n{block}\n", self.E),
+                         f"### New Features\n- a (#1)\n- Add (#7)\n  - detail\n\n{block}\n")
+        one_line = "```npm i -g x```\n\n### New Features\n- a (#1)\n"
+        self.assertEqual(rn.insert_entry(one_line, self.E), one_line + "- Add (#7)\n  - detail\n")
         nested = "- a (#1)\n  ```\n- not an item\n  ```\n"
         self.assertEqual(rn.insert_entry(f"### New Features\n{nested}", self.E),
                          f"### New Features\n{nested}- Add (#7)\n  - detail\n")
@@ -314,7 +320,7 @@ class Publish(unittest.TestCase):
         with self.assertRaises(rn.Stop) as e:
             publish(gh, "v2.0.0")
         self.assertNotIn("gh release edit", str(e.exception))
-        self.assertIn("v1.3.1 (belongs to v1.3.1)", str(e.exception))
+        self.assertIn("abandoned: v1.3.1.", str(e.exception))
 
     def test_notes_of_a_pr_outside_the_tag_stop_it(self):
         gh = FakeGitHub(["v1.3.0"])
@@ -338,6 +344,63 @@ class Publish(unittest.TestCase):
         self.assertIn("already in v1.3.1", str(e.exception))
         gh._add("v1.3.1", False, "by hand")
         self.assertIn("v1.4.1", publish(gh, "v1.4.1").published())
+
+    def stop(self, gh, tag, **kw):
+        with self.assertRaises(rn.Stop) as e:
+            publish(gh, tag, **kw)
+        return str(e.exception)
+
+    def test_a_retried_build_takes_the_draft(self):
+        gh = draft(FakeGitHub(["v1.5.0"], published=["v1.5.0"]), "feat: x", 1, "one", text=entry(1))
+        gh.commits |= {"v1.6.0+13": {"one"}, "v1.6.0+14": {"one"}}  # the build of +13 failed, so its job never ran
+        self.assertIn("(#1)", publish(gh, "v1.6.0+14").published()["v1.6.0+14"])
+
+    def test_the_way_out_of_an_abandoned_tag(self):
+        gh = draft(FakeGitHub(["v1.5.0"], published=["v1.5.0"]), "feat: x", 1, "one", text=entry(1))
+        gh.commits |= {"v1.6.0": {"one"}, "v1.6.1": {"one"}}  # v1.6.0 was given up for v1.6.1
+        self.assertIn("delete the tag if it was abandoned: v1.6.0", self.stop(gh, "v1.6.1"))
+        gh.update(gh.releases()[-1], tag_name="v1.6.1")  # renaming is not the way out, and the message says what is
+        self.assertIn("or delete that tag if it was abandoned", self.stop(gh, "v1.6.1"))
+        del gh.commits["v1.6.0"]
+        self.assertIn("(#1)", publish(gh, "v1.6.1").published()["v1.6.1"])
+
+    def test_notes_left_behind_by_an_abandoned_tag_are_pointed_out(self):
+        gh = draft(FakeGitHub(["v1.5.0"], published=["v1.5.0"]), "feat: x", 1, "one", text=entry(1))
+        gh.commits["v1.6.0"] = {"one"}
+        draft(gh, "fix: y", 2, "two", text=entry(2))
+        gh.commits["v1.6.1"] = {"one", "two"}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            publish(gh, "v1.6.1")
+        self.assertRegex(out.getvalue(), r"::warning::.*v1\.6\.0")
+
+    def test_a_draft_of_an_already_published_tag_can_be_renamed(self):
+        gh = FakeGitHub(["v1.3.0", "v1.4.1", "v2.0.0"], ["v1.4.0"], ["v1.3.0", "v1.4.1"])  # v1.4.1 was released by hand
+        self.assertIn("gh release edit v1.4.0 --tag v2.0.0 --title v2.0.0", self.stop(gh, "v2.0.0"))
+
+    def test_files_never_go_to_another_release_of_the_same_name(self):
+        gh = publish(FakeGitHub(["v1.6.0", "v1.6.0+14"], ["v1.6.0"], ["v1.6.0"]), "v1.6.0+14", files=self.F)
+        self.assertEqual([x[:2] for x in gh.log], [("update", "v1.6.0"), ("upload", "v1.6.0+14"), ("update", "v1.6.0+14")])
+        self.assertNotIn("draft", gh.log[0][2])
+
+    def test_references_a_person_edited_are_checked_too(self):
+        for line in ("- Faster start (#1, #50)", "* late (#50)", "- late (#50).", "- late (thanks @x, #50)"):
+            gh = FakeGitHub(["v1.3.0", "v1.4.0"], [("v1.4.0", f"### Bug Fixes\n{line}\n  - nested (#60)\n")])
+            gh.merged |= {50: "late", 60: "late"}
+            message = self.stop(gh, "v1.4.0")
+            self.assertIn("#50", message, line)
+            self.assertNotIn("#60", message, line)
+            self.assertIn("cherry-picked from #50", message)
+        gh = FakeGitHub(["v1.3.0", "v1.4.0"], [("v1.4.0", "### Bug Fixes\n- Fix crash, cherry-picked from #50\n")])
+        gh.merged[50] = "late"
+        self.assertIn("v1.4.0", publish(gh, "v1.4.0").published())
+
+    def test_a_tag_unlike_every_release_so_far_gets_no_generated_release(self):
+        gh = FakeGitHub(["v2.11.3.4", "v2.12.0"], published=["v2.11.3.4"])  # an upstream tag pushed to a fork
+        self.stop(gh, "v2.12.0")
+        self.assertEqual(gh.log, [])
+        gh = FakeGitHub(["v2.11.0", "v2.11.3.4", "v2.11.3.5"], published=["v2.11.0", "v2.11.3.4"])
+        self.assertIn("v2.11.3.5", publish(gh, "v2.11.3.5").published())
 
     def test_a_tag_that_is_gone_stops(self):
         gh = FakeGitHub(["v1.3.0"], ["v1.4.0"])
@@ -381,8 +444,9 @@ class Publish(unittest.TestCase):
 
     def test_files_go_up_before_the_release_is_public(self):
         gh = publish(FakeGitHub(["v1.2.4"], ["v1.2.4"]), "v1.2.4", latest=False, files=self.F)
-        self.assertEqual([x[0] for x in gh.log], ["upload", "update"])
-        self.assertEqual(gh.log[1][2]["make_latest"], "false")
+        self.assertEqual([x[0] for x in gh.log], ["update", "upload", "update"])
+        self.assertNotIn("draft", gh.log[0][2])
+        self.assertEqual(gh.log[2][2]["make_latest"], "false")
 
     def test_a_tag_that_is_not_a_release_stops(self):
         for tag in ("v1", "v1-rc", "v1.2.0-rc1", "sync/test/main", ""):
@@ -465,7 +529,10 @@ class EveryOrder(unittest.TestCase):
         plans += [(("tag", t), ("pr", "fix"), (kind, u), ("pr", "feat")) for t in tags for kind in ("tag", "hotfix")
                   for u in ("v1.3.2", "v1.4.1", "v2.0.1") if kind == "hotfix" or ONE[0].sort([t, u]) == [t, u]]
         for events in plans:
-            for order in self.orders(len(events)):
+            whole = self.orders(len(events))
+            failed_builds = [[s for s in order if s != ("job", i)] for i, e in enumerate(events) if e[0] != "pr"
+                             for order in whole if order[-1] == ("job", i)]  # a tag whose publish job never runs
+            for order in whole + failed_builds:
                 for before in ((), ("fix",), ("feat",), ("fix", "feat")):
                     gh, stops = self.play(before, events, order)
                     context = (before, events, order)
@@ -591,7 +658,7 @@ class CommandLine(unittest.TestCase):
         _, log = self.run_cli("publish", FAKE_BODY=body, FAKE_COMPARE="behind", **self.PUBLISH)
         self.assertEqual([a[1] for a, _ in log if "/compare/" in a[1]], ["repos/o/r/compare/v1.2.4...sha5"])
         self.assertEqual([a[1:] for a, _ in log if "/pulls/" in a[1]],  # an open PR has a merge_commit_sha too
-                         [[f"repos/o/r/pulls/{n}", "-q", "select(.merged_at) | .merge_commit_sha"] for n in (5, 404, 9)])
+                         [[f"repos/o/r/pulls/{n}", "-q", "select(.merged_at) | .merge_commit_sha"] for n in (5, 9, 404)])
         (self.dir / "log").unlink()
         out, log = self.run_cli("publish", rc=1, FAKE_BODY=body, FAKE_COMPARE="ahead", **self.PUBLISH)
         self.assertIn("#5", out)
@@ -621,6 +688,7 @@ class CommandLine(unittest.TestCase):
         (self.dir / "assets" / "sub").mkdir(parents=True)
         (self.dir / "assets" / "sub" / "a.zip").write_text("x")
         _, log = self.run_cli("publish", TAG="v1.2.4", LATEST="false", GENERATE_NOTES="true", ASSETS="assets")
+        self.assertEqual(log[-3][1], {"tag_name": "v1.2.4", "name": "v1.2.4"})
         self.assertEqual(log[-2][0], ["release", "upload", "v1.2.4", "assets/sub/a.zip", "--clobber", "-R", "o/r"])
         self.assertEqual(log[-1], [["api", "-X", "PATCH", "repos/o/r/releases/5", "--input", "-"],
                                    {"tag_name": "v1.2.4", "name": "v1.2.4", "draft": False, "make_latest": "false"}])
