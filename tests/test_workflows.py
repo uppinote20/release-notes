@@ -28,6 +28,11 @@ class Shared(unittest.TestCase):
         self.assertEqual({k: j["permissions"] for k, j in FLOWS["publish"]["jobs"].items()},
                          {"publish": {"contents": "write", "pull-requests": "read"}})
 
+    def test_the_caller_chooses_the_runner_and_the_default_is_hosted(self):
+        for name in SHARED:
+            for job, spec in FLOWS[name]["jobs"].items():
+                self.assertEqual(spec["runs-on"], "${{ fromJSON(vars.LIGHT_RUNNER || '\"ubuntu-latest\"') }}", (name, job))
+
     def test_only_the_jobs_that_write_wait_in_the_queue(self):
         for name in SHARED:
             self.assertNotIn("concurrency", FLOWS[name])

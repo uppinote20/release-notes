@@ -1,5 +1,6 @@
 # Reusable workflow: publish the draft release that belongs to the pushed tag (see owner() in release_notes.py).
 # Call it from a workflow triggered by the tag push, after the repository's own build or deploy jobs.
+# vars.LIGHT_RUNNER is the caller's variable: see "Which runner" in the README.
 name: Publish release
 
 on:
@@ -22,7 +23,7 @@ permissions: {}
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 5
     # Shared with the publish job in draft.yml, which rewrites the draft's whole body.
     concurrency:
