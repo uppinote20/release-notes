@@ -33,6 +33,11 @@ jobs:
       contents: write
       pull-requests: read # to check that the PRs in the draft are in the tag
     steps:
+      # The download adds to a folder that is there, and a runner of the caller's own keeps the last release's.
+      - name: Drop the files of an earlier run
+        if: inputs.artifacts != ''
+        run: rm -rf assets
+
       # Before the scripts, so nothing a build put into the artifact can replace them.
       - name: Download the files to attach
         if: inputs.artifacts != ''

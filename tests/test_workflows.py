@@ -61,11 +61,13 @@ class Shared(unittest.TestCase):
     def test_no_file_from_another_job_can_replace_the_scripts(self):
         self.assertNotIn("artifact@", FILES["draft"])
         steps = FLOWS["publish"]["jobs"]["publish"]["steps"]
-        self.assertIn("download-artifact@", steps[0]["uses"])
-        self.assertEqual(steps[0]["with"]["path"], "assets")
+        self.assertEqual(steps[0]["run"], "rm -rf assets")  # a runner that keeps its files would attach old ones
+        self.assertEqual(steps[0]["if"], steps[1]["if"])
+        self.assertIn("download-artifact@", steps[1]["uses"])
+        self.assertEqual(steps[1]["with"]["path"], "assets")
         # One folder per artifact: merged, files of the same name would replace each other before the script can tell.
-        self.assertNotIn("merge-multiple", steps[0]["with"])
-        self.assertEqual(steps[1]["with"]["path"], ".release-notes")
+        self.assertNotIn("merge-multiple", steps[1]["with"])
+        self.assertEqual(steps[2]["with"]["path"], ".release-notes")
 
     def test_scripts_come_from_the_workflows_own_commit(self):
         for name in SHARED:
