@@ -67,6 +67,16 @@ class ReleaseScript(unittest.TestCase):
         self.assertIn("vX.Y.Z", self.run_script("--rollback", "v1-rc", rc=1))
         self.assertEqual(self.tags(), before)
 
+    def test_a_version_someone_else_releases_meanwhile_is_not_overwritten(self):
+        other = self.git("commit-tree", "HEAD^{tree}", "-m", "other")
+        (self.src / "tests/test_ok.py").write_text(  # the tests run between the first check and the push
+            "import subprocess, unittest\nclass T(unittest.TestCase):\n    def test(self):\n"
+            f"        subprocess.run(['git', 'push', '-q', 'origin', '{other}:refs/tags/v1.0.0'], check=True)\n")
+        self.commit("race")
+        self.git("push", "-q", "origin", "main")
+        self.assertIn("push --atomic", self.run_script("v1.0.0", rc=1))
+        self.assertEqual(self.tags(), {"v1.0.0": other})
+
     def test_only_the_tested_clean_tip_of_main_is_released(self):
         self.commit("not pushed")
         self.assertIn("origin/main", self.run_script("v1.0.0", rc=1))

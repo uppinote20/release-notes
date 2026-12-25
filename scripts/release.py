@@ -52,9 +52,10 @@ def tested_head(rc: bool) -> str:
     return head
 
 
-def push(sha: str, tags: list[str], dry: bool) -> None:
-    """Point the tags at sha in one atomic push: if one is refused, all of them stay as they were."""
-    old = {t: git("ls-remote", "origin", f"refs/tags/{t}").partition("\t")[0] for t in tags}
+def push(sha: str, moving: str, dry: bool, new: str = "") -> None:
+    """Point the moving tag, and a new pinned one, at sha in one atomic push: if one is refused, both stay as they were."""
+    old = {new: ""} if new else {}  # never read again: a version that appeared meanwhile must refuse the push
+    old[moving] = git("ls-remote", "origin", f"refs/tags/{moving}").partition("\t")[0]
     for tag, sha_before in old.items():
         print(f"{tag}: {sha_before[:7] or 'new'} -> {sha[:7]}")
     if dry:
@@ -62,7 +63,7 @@ def push(sha: str, tags: list[str], dry: bool) -> None:
         return
     # The lease refuses the push if someone moved a tag since it was read; an empty value means "must not exist".
     leases = [f"--force-with-lease=refs/tags/{t}:{o}" for t, o in old.items()]
-    git("push", "--atomic", *leases, "origin", *(f"{sha}:refs/tags/{t}" for t in tags))
+    git("push", "--atomic", *leases, "origin", *(f"{sha}:refs/tags/{t}" for t in old))
 
 
 def main() -> None:
@@ -78,14 +79,14 @@ def main() -> None:
         if not sha:
             sys.exit(f"{a.rollback} was never released")
         git("fetch", "-q", "origin", f"refs/tags/{a.rollback}")
-        push(sha, [moving], a.dry_run)
+        push(sha, moving, a.dry_run)
     elif a.rc:
-        push(tested_head(rc=True), ["v1-rc"], a.dry_run)
+        push(tested_head(rc=True), "v1-rc", a.dry_run)
     else:
         moving = major_tag(a.version)
         if remote_tag(a.version):
             sys.exit(f"{a.version} is already released; pick the next version")
-        push(tested_head(rc=False), [a.version, moving], a.dry_run)
+        push(tested_head(rc=False), moving, a.dry_run, new=a.version)
 
 
 if __name__ == "__main__":
