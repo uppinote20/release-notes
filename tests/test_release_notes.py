@@ -1,0 +1,648 @@
+"""release_notes.py against an in-memory GitHub, plus the real gh command lines against a fake gh."""
+from __future__ import annotations
+
+import collections
+import itertools
+import json
+import os
+import pathlib
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import release_notes as rn  # noqa: E402
+
+ONE = rn.parse_tracks("v0.1.0")
+TWO = rn.parse_tracks("v0.1.0 mobile-v1.0.0")
+OLD = "## What's Changed\n\n### Bug Fixes\n- old fix (#1)\n"
+
+
+class FakeGitHub:
+    """Tags with the commits they contain, and releases. Same methods as rn.GitHub."""
+
+    def __init__(self, tags=(), drafts=(), published=()):
+        self.commits = {t: set() for t in tags}
+        self.merged = {}  # PR number -> merge commit
+        self.all = []
+        self.log = []
+        for tag in published:
+            self._add(tag, False, "published")
+        for d in drafts:
+            tag, body = d if isinstance(d, tuple) else (d, OLD)
+            self._add(tag, True, body)
+
+    def _add(self, tag, draft, body):
+        r = rn.Release(id=len(self.all) + 1, tag=tag, draft=draft, body=body)
+        self.all.append(r)
+        return r
+
+    def tags(self):
+        return list(self.commits)
+
+    def releases(self):
+        return list(self.all)
+
+    def compare(self, base, head):
+        return "behind" if head in self.commits[base] else "ahead"
+
+    def merge_commit(self, pr):
+        return self.merged.get(pr)
+
+    def create_draft(self, tag, body):
+        self.log.append(("create", tag))
+        self._add(tag, True, body)
+
+    def update(self, release, **fields):
+        self.log.append(("update", release.tag, fields))
+        i = next(i for i, r in enumerate(self.all) if r.id == release.id)
+        names = {"tag_name": "tag", "draft": "draft", "body": "body"}
+        old = self.all[i]
+        self.all[i] = rn.Release(**{**old.__dict__, **{names[k]: v for k, v in fields.items() if k in names}})
+
+    def upload(self, release, files):
+        self.log.append(("upload", release.tag, [f.name for f in files]))
+
+    def create_generated(self, tag, previous, latest, files):
+        self.log.append(("generated", tag, previous, latest, [f.name for f in files]))
+        self._add(tag, False, "generated")
+
+    def drafts(self):
+        return {r.tag: r.body for r in self.all if r.draft}
+
+    def published(self):
+        return {r.tag: r.body for r in self.all if not r.draft}
+
+
+def entry(pr=7, category="New Features", text="Add thing", track=""):
+    head = f"TRACK: {track}\n" if track else ""
+    return f"{head}CATEGORY: {category}\n- {text} (#{pr})\n  - detail\n"
+
+
+def draft(gh, title="fix: y", pr=7, sha="abc123", tracks=ONE, text=None):
+    text = entry(pr) if text is None else text
+    gh.merged[pr] = sha
+    rn.draft(gh, pr, title, sha, tracks, rn.parse_entries(text, tracks, pr))
+    return gh
+
+
+def publish(gh, tag, latest=True, generate=True, files=()):
+    rn.publish(gh, tag, latest, generate, list(files))
+    return gh
+
+
+class Tracks(unittest.TestCase):
+    def test_a_first_tag_gives_prefix_start_and_parts(self):
+        got = [(t.prefix, t.start, t.parts) for t in rn.parse_tracks("v0.1.0  mobile-v1.0.0\n app2-v10.2.3 1.2.3.4")]
+        self.assertEqual(got, [("v", "v0.1.0", 3), ("mobile-v", "mobile-v1.0.0", 3), ("app2-v", "app2-v10.2.3", 3), ("", "1.2.3.4", 4)])
+
+    def test_bad_tracks_stop(self):
+        for bad in ("", "v1", "v1.2", "v1.2.3.4.5", "v1.2.3 v2.0.0", "v1.2.3-rc1", "$(x)1.2.3"):
+            with self.assertRaises(rn.Stop, msg=bad):
+                rn.parse_tracks(bad)
+
+    def test_versions_stay_inside_their_track(self):
+        ext, mobile = TWO
+        self.assertEqual(ext.version("v1.2.3+14"), (1, 2, 3))
+        self.assertEqual(mobile.version("mobile-v1.2.3"), (1, 2, 3))
+        for tag in ("mobile-v1.2.3", "v1", "v1-rc", "v1.2.3.4", "v1.2.3-rc1", "sync/test/main", "xv1.2.3"):
+            self.assertIsNone(ext.version(tag), tag)
+
+    def test_tags_sort_by_version_then_build(self):
+        want = ["v1.6.0", "v1.6.0+9", "v1.6.0+14", "v1.6.0+14.1", "v1.10.0"]
+        self.assertEqual(ONE[0].sort([*reversed(want), "v1", "mobile-v3.0.0", "v1.2.3.4"]), want)
+
+    def test_owner_is_the_lowest_tag_at_or_above_the_draft(self):
+        tags = [(1, 3, 0), (2, 0, 0), (2, 0, 1)]
+        self.assertEqual(rn.owner((1, 4, 0), tags), (2, 0, 0))
+        self.assertEqual(rn.owner((2, 0, 1), tags), (2, 0, 1))
+        self.assertIsNone(rn.owner((2, 0, 2), tags))
+
+
+class Entries(unittest.TestCase):
+    def parse(self, text, tracks=ONE):
+        return {t.prefix: (e.category, e.lines) for t, e in rn.parse_entries(text, tracks, 7).items()}
+
+    def test_one_track(self):
+        self.assertEqual(self.parse("CATEGORY: Bug Fixes\n- Fix (#7)\n  - why\n"), {"v": ("Bug Fixes", ["- Fix (#7)", "  - why"])})
+        self.assertEqual(self.parse("TRACK: v\nCATEGORY: Bug Fixes\n- Fix (#7)")["v"][0], "Bug Fixes")
+
+    def test_the_pr_reference_is_added_when_missing(self):
+        self.assertEqual(self.parse("CATEGORY: Bug Fixes\n- No reference")["v"][1], ["- No reference (#7)"])
+
+    def test_one_entry_per_track(self):
+        got = self.parse(entry(track="v") + "\n" + entry(track="mobile-v", category="Bug Fixes"), TWO)
+        self.assertEqual({k: v[0] for k, v in got.items()}, {"v": "New Features", "mobile-v": "Bug Fixes"})
+
+    def test_off_format_stops(self):
+        bad = {
+            "empty": "", "category": "CATEGORY: Whatever\n- x", "no bullet": "CATEGORY: Bug Fixes\nx",
+            "no line": "CATEGORY: Bug Fixes", "two bullets": "CATEGORY: Bug Fixes\n- a\n- b",
+            "too many": "CATEGORY: Bug Fixes\n- a" + "\n  - b" * 5, "too long": "CATEGORY: Bug Fixes\n- " + "a" * 1500,
+            "heading": "CATEGORY: Bug Fixes\n- a\n### New Features", "unknown track": entry(track="other-v"),
+        }
+        for name, text in bad.items():
+            with self.assertRaises(rn.Stop, msg=name):
+                rn.parse_entries(text, ONE, 7)
+        for name, text in {"track missing": entry(), "track twice": entry(track="v") * 2, "text before": "x\n" + entry(track="v")}.items():
+            with self.assertRaises(rn.Stop, msg=name):
+                rn.parse_entries(text, TWO, 7)
+
+
+class Body(unittest.TestCase):
+    E = rn.Entry("New Features", ["- Add (#7)", "  - detail"])
+
+    def test_new_body(self):
+        self.assertEqual(rn.insert_entry("", self.E), "## What's Changed\n\n### New Features\n- Add (#7)\n  - detail\n")
+
+    def test_sections_keep_their_order(self):
+        self.assertEqual(rn.insert_entry(OLD, self.E),
+                         "## What's Changed\n\n### New Features\n- Add (#7)\n  - detail\n\n### Bug Fixes\n- old fix (#1)\n")
+        self.assertEqual(rn.insert_entry(OLD, rn.Entry("Maintenance", ["- Bump (#7)"])),
+                         "## What's Changed\n\n### Bug Fixes\n- old fix (#1)\n\n### Maintenance\n- Bump (#7)\n")
+
+    def test_entry_goes_after_the_last_one_of_its_section(self):
+        body = "### New Features\n- a (#1)\n  - more\n\n### Bug Fixes\n- b (#2)"
+        self.assertEqual(rn.insert_entry(body, self.E),
+                         "### New Features\n- a (#1)\n  - more\n- Add (#7)\n  - detail\n\n### Bug Fixes\n- b (#2)\n")
+
+    def test_text_a_person_wrote_is_untouched(self):
+        body = "Intro one\r\n\r\nIntro two\r\n\r\n### New Features\r\n* a by @x\r\n\r\n### Notes for users\r\nplain\r\n\r\n**Full Changelog**: url\r\n"
+        self.assertEqual(rn.insert_entry(body, self.E),
+                         "Intro one\n\nIntro two\n\n### New Features\n* a by @x\n- Add (#7)\n  - detail\n\n### Notes for users\nplain\n\n**Full Changelog**: url\n")
+
+    def test_a_trailing_line_stays_last_in_its_section(self):
+        body = "### New Features\n- a (#1)\n\n**Full Changelog**: url\n"
+        self.assertEqual(rn.insert_entry(body, self.E),
+                         "### New Features\n- a (#1)\n- Add (#7)\n  - detail\n\n**Full Changelog**: url\n")
+
+    def test_a_new_last_section_goes_before_the_closing_line(self):
+        self.assertEqual(rn.insert_entry(OLD + "\n**Full Changelog**: url\n", rn.Entry("Maintenance", ["- Bump (#7)"])),
+                         OLD + "\n### Maintenance\n- Bump (#7)\n\n**Full Changelog**: url\n")
+
+    def test_code_blocks_are_not_read_as_text(self):
+        block = "```diff\n- old\n### Bug Fixes\n+ new\n```"
+        self.assertEqual(rn.insert_entry(f"### New Features\n- a (#1)\n\n{block}\n", self.E),
+                         f"### New Features\n- a (#1)\n- Add (#7)\n  - detail\n\n{block}\n")
+        nested = "- a (#1)\n  ```\n- not an item\n  ```\n"
+        self.assertEqual(rn.insert_entry(f"### New Features\n{nested}", self.E),
+                         f"### New Features\n{nested}- Add (#7)\n  - detail\n")
+
+    def test_every_kind_of_list_and_wrapped_items(self):
+        for items in ("1. one\n2. two", "* one\n+ two", "- one that a person\nwrapped by hand", "- one\n\n  its second paragraph"):
+            self.assertEqual(rn.insert_entry(f"### New Features\n{items}\n\nClosing words.\n", self.E),
+                             f"### New Features\n{items}\n- Add (#7)\n  - detail\n\nClosing words.\n")
+
+    def test_a_section_with_text_only(self):
+        self.assertEqual(rn.insert_entry("### New Features\nSome words.\n\n### Bug Fixes\n- b (#2)", self.E),
+                         "### New Features\nSome words.\n\n- Add (#7)\n  - detail\n\n### Bug Fixes\n- b (#2)\n")
+
+    def test_only_top_headings_end_a_section(self):
+        body = "### New Features\n- a (#1)\n\n#### Details\n- b (#2)\n\n## Thanks\n- everyone\n"
+        self.assertEqual(rn.insert_entry(body, self.E),
+                         "### New Features\n- a (#1)\n\n#### Details\n- b (#2)\n- Add (#7)\n  - detail\n\n## Thanks\n- everyone\n")
+
+    def test_an_empty_section(self):
+        self.assertEqual(rn.insert_entry("### New Features\n\n### Bug Fixes\n- b (#2)", self.E),
+                         "### New Features\n- Add (#7)\n  - detail\n\n### Bug Fixes\n- b (#2)\n")
+
+
+class Draft(unittest.TestCase):
+    def test_next_version(self):
+        cases = [
+            ("feat: x", [], "v0.1.0", ONE), ("fix: y", ["v1.2.3", "sync/test/main", "v1"], "v1.2.4", ONE),
+            ("feat(ui): z", ["v1.2.3"], "v1.3.0", ONE), ("feat!: z", ["v1.2.3"], "v1.3.0", ONE),
+            ("feature: z", ["v1.2.3"], "v1.2.4", ONE),
+            ("fix: y", ["v1.6.0+14", "v1.6.0+9", "v1.5.0+11"], "v1.6.1", ONE),
+            ("fix: y", ["v1.9.0", "v1.10.0"], "v1.10.1", ONE),
+            ("feat: y", ["v2.11.3.4", "v2.11.3.10", "v1.2.3"], "v2.11.3.11", rn.parse_tracks("v0.1.0.0")),
+            ("fix: y", ["1.4.0", "v9.9.9"], "1.4.1", rn.parse_tracks("0.1.0")),
+            ("fix: y", ["v9.0.0", "mobile-v1.6.0"], "mobile-v1.6.1", rn.parse_tracks("mobile-v1.0.0")),
+        ]
+        for title, tags, want, tracks in cases:
+            self.assertEqual(list(draft(FakeGitHub(tags), title, tracks=tracks).drafts()), [want], (title, tags))
+
+    def test_a_higher_need_renames_the_draft_and_keeps_its_entries(self):
+        gh = draft(FakeGitHub(["v1.2.3"], ["v1.2.4"]), "feat: z")
+        self.assertEqual(list(gh.drafts()), ["v1.3.0"])
+        self.assertEqual(gh.log[0][2]["name"], "v1.3.0")
+        for want in ("- old fix (#1)", "- Add thing (#7)"):
+            self.assertIn(want, gh.drafts()["v1.3.0"])
+
+    def test_a_lower_need_keeps_the_draft_name(self):
+        gh = draft(FakeGitHub(["v1.2.3"], ["v1.3.0"]))
+        self.assertEqual(list(gh.drafts()), ["v1.3.0"])
+        self.assertEqual(set(gh.log[0][2]), {"body"})
+
+    def test_a_pr_already_in_the_last_tag_is_not_added(self):
+        gh = FakeGitHub(["v1.2.3"], ["v1.2.4"])
+        gh.commits["v1.2.3"].add("abc123")
+        self.assertEqual(draft(gh).log, [])
+
+    def test_the_newest_build_of_a_version_decides(self):
+        gh = FakeGitHub(["v1.6.0", "v1.6.0+14", "v1.6.0+9"])
+        gh.commits["v1.6.0+14"].add("abc123")
+        self.assertEqual(draft(gh).log, [])
+
+    def test_a_re_run_leaves_the_entry_alone(self):
+        gh = FakeGitHub(["v1.2.3"], [("v1.2.4", "### Bug Fixes\n- edited by hand (#7) \r\n")])
+        self.assertEqual(draft(gh, "feat: x").log, [])
+
+    def test_other_prs_references_do_not_count(self):
+        gh = FakeGitHub(["v1.2.3"], [("v1.2.4", "### Bug Fixes\n- keep (#77)\n  - see (#7)")])
+        self.assertIn("- Add thing (#7)", draft(gh).drafts()["v1.2.4"])
+
+    def test_a_pending_draft_is_not_touched(self):
+        for tag, pending in (("v1.2.4", "v1.2.4"), ("v1.2.4+9", "v1.2.4"), ("v2.0.0", "v1.3.0")):
+            gh = FakeGitHub(["v1.2.3", tag], [pending])
+            draft(gh)
+            self.assertEqual(gh.drafts()[pending], OLD, tag)
+            self.assertEqual(len(gh.drafts()), 2, tag)
+            new = max(gh.drafts())
+            self.assertNotIn("old fix", gh.drafts()[new])
+            draft(gh, pr=8, sha="def", text=entry(8))
+            self.assertEqual(len(gh.drafts()), 2, "later PRs collect in the new draft")
+
+    def test_tracks_do_not_mix(self):
+        gh = FakeGitHub(["v0.15.0", "mobile-v1.6.0"], ["mobile-v1.6.1", "v0.15.1"])
+        draft(gh, tracks=TWO, text=entry(track="mobile-v"))
+        self.assertEqual(gh.drafts()["v0.15.1"], OLD)
+        self.assertIn("(#7)", gh.drafts()["mobile-v1.6.1"])
+
+    def test_a_re_run_after_half_of_the_tracks_adds_the_rest(self):
+        gh = FakeGitHub(["v0.15.0", "mobile-v1.6.0"], [("v0.15.1", OLD + "- mine, reworded (#7)\n"), "mobile-v1.6.1"])
+        draft(gh, tracks=TWO, text=entry(track="v") + entry(track="mobile-v"))
+        self.assertEqual([x[1] for x in gh.log], ["mobile-v1.6.1"])
+
+    def test_two_collecting_drafts_use_the_highest(self):
+        gh = draft(FakeGitHub(["v1.2.3"], ["v1.10.0", "v1.9.0"]))
+        self.assertIn("(#7)", gh.drafts()["v1.10.0"])
+        self.assertEqual(gh.drafts()["v1.9.0"], OLD)
+
+
+class Publish(unittest.TestCase):
+    F = [pathlib.Path("assets/main.js")]
+
+    def test_the_tags_own_draft(self):
+        for tag, drafts, picked in (("v1.2.4", ["v1.2.5", "v1.2.4"], "v1.2.4"), ("v1.2.4+7", ["v1.2.5", "v1.2.4"], "v1.2.4"),
+                                    ("v2.0.0", ["v1.3.0"], "v1.3.0"), ("v2.0.0", ["v2.0.1", "v1.3.0"], "v1.3.0")):
+            gh = publish(FakeGitHub(["v1.2.3", tag], drafts), tag)
+            self.assertEqual(gh.log, [("update", picked, {"tag_name": tag, "name": tag, "draft": False, "make_latest": "true"})])
+
+    def test_two_tags_in_a_row(self):
+        tags = ["v1.3.0", "v2.0.0", "v2.0.1"]
+        gh = publish(FakeGitHub(tags, ["v1.4.0", "v2.0.1"]), "v2.0.1")
+        self.assertEqual(list(gh.published()), ["v2.0.1"])
+        self.assertEqual(list(publish(gh, "v2.0.0").published()), ["v2.0.0", "v2.0.1"])
+        with self.assertRaises(rn.Stop):  # v1.4.0 belongs to v2.0.0, so v2.0.1 must not take it
+            publish(FakeGitHub(tags, ["v1.4.0"]), "v2.0.1")
+
+    def test_no_draft_of_its_own_stops_with_the_fix(self):
+        for tag, drafts in (("v1.3.1", ["v1.4.0"]), ("v2.0.0", ["v1.4.0", "v1.5.0"])):
+            gh = FakeGitHub(["v1.3.0", tag], drafts)
+            with self.assertRaises(rn.Stop) as e:
+                publish(gh, tag)
+            self.assertEqual(gh.log, [])
+            self.assertIn(f"gh release edit {drafts[0]} --tag {tag} --title {tag}", str(e.exception))
+
+    def test_the_fix_never_names_another_tags_draft(self):
+        gh = FakeGitHub(["v1.3.0", "v1.3.1", "v2.0.0"], ["v1.3.1"])
+        with self.assertRaises(rn.Stop) as e:
+            publish(gh, "v2.0.0")
+        self.assertNotIn("gh release edit", str(e.exception))
+        self.assertIn("v1.3.1 (belongs to v1.3.1)", str(e.exception))
+
+    def test_notes_of_a_pr_outside_the_tag_stop_it(self):
+        gh = FakeGitHub(["v1.3.0"])
+        draft(gh, "feat: x", 1, "in")
+        draft(gh, "fix: y", 50, "late", text=entry(50))
+        gh.commits["v1.4.0"] = {"in"}
+        before = list(gh.log)
+        with self.assertRaises(rn.Stop) as e:
+            publish(gh, "v1.4.0", files=self.F)
+        self.assertIn("#50", str(e.exception))
+        self.assertNotIn("#1 ", str(e.exception))
+        self.assertEqual(gh.log, before)
+        gh.commits["v1.4.0"].add("late")
+        self.assertIn("v1.4.0", publish(gh, "v1.4.0").published())
+
+    def test_notes_of_a_lower_unreleased_tag_stop_it(self):
+        gh = draft(FakeGitHub(["v1.3.0"], published=["v1.3.0"]), "feat: x", 1, "one", text=entry(1))
+        gh.commits |= {"v1.3.1": {"one"}, "v1.4.1": {"one"}}
+        with self.assertRaises(rn.Stop) as e:
+            publish(gh, "v1.4.1")
+        self.assertIn("already in v1.3.1", str(e.exception))
+        gh._add("v1.3.1", False, "by hand")
+        self.assertIn("v1.4.1", publish(gh, "v1.4.1").published())
+
+    def test_a_tag_that_is_gone_stops(self):
+        gh = FakeGitHub(["v1.3.0"], ["v1.4.0"])
+        with self.assertRaises(rn.Stop):
+            publish(gh, "v1.4.0")
+        self.assertEqual(gh.log, [])
+
+    def test_only_the_highest_tag_becomes_latest(self):
+        tags = ["v1.9.0", "v1.9.1", "v2.0.0", "v2.0.0+2", "mobile-v3.0.0"]
+        for tag, want in (("v1.9.1", "false"), ("v2.0.0", "false"), ("v2.0.0+2", "true")):
+            gh = publish(FakeGitHub(tags, [tag.partition("+")[0]]), tag)
+            self.assertEqual(gh.log[0][2]["make_latest"], want, tag)
+        self.assertIs(publish(FakeGitHub(tags), "v1.9.1").log[0][3], False)
+
+    def test_a_draft_of_the_same_version_wins(self):
+        gh = publish(FakeGitHub(["v1.3.0", "v2.0.0"], ["v1.4.0", "v2.0.0"]), "v2.0.0")
+        self.assertEqual(gh.log[0][1], "v2.0.0")
+
+    def test_a_tag_of_another_shape_stops_while_a_draft_waits(self):
+        for tags, tag, waiting in ((["v2.11.3.4", "v2.12.0"], "v2.12.0", "v2.11.3.5"), (["v1.4.0", "v1.4.0.1"], "v1.4.0.1", "v1.4.1")):
+            gh = FakeGitHub(tags, [waiting])
+            with self.assertRaises(rn.Stop, msg=tag):
+                publish(gh, tag)
+            self.assertEqual(gh.log, [])
+
+    def test_a_rebuild_without_a_draft_lists_only_what_is_new(self):
+        gh = publish(FakeGitHub(["v1.5.0", "v1.6.0+13", "v1.6.0+14"], published=["v1.6.0+13"]), "v1.6.0+14")
+        self.assertEqual(gh.log[0][:3], ("generated", "v1.6.0+14", "v1.6.0+13"))
+
+    def test_no_draft_at_all(self):
+        gh = publish(FakeGitHub(["v1.3.0", "v1.10.0", "mobile-v9.0.0", "v2.0.0"], ["mobile-v9.0.1"]), "v2.0.0", files=self.F)
+        self.assertEqual(gh.log, [("generated", "v2.0.0", "v1.10.0", True, ["main.js"])])
+        self.assertEqual(publish(FakeGitHub(["v1.0.0"]), "v1.0.0").log[0][2], None)
+        with self.assertRaises(rn.Stop):
+            publish(FakeGitHub(["mobile-v1.0.0"], ["v0.2.0"]), "mobile-v1.0.0", generate=False)
+
+    def test_a_re_run_does_not_take_the_next_draft(self):
+        gh = FakeGitHub(["v1.2.4"], ["v1.2.5"], ["v1.2.4"])
+        self.assertEqual(publish(gh, "v1.2.4").log, [])
+        self.assertEqual(publish(gh, "v1.2.4", files=self.F).log, [("upload", "v1.2.4", ["main.js"])])
+
+    def test_files_go_up_before_the_release_is_public(self):
+        gh = publish(FakeGitHub(["v1.2.4"], ["v1.2.4"]), "v1.2.4", latest=False, files=self.F)
+        self.assertEqual([x[0] for x in gh.log], ["upload", "update"])
+        self.assertEqual(gh.log[1][2]["make_latest"], "false")
+
+    def test_a_tag_that_is_not_a_release_stops(self):
+        for tag in ("v1", "v1-rc", "v1.2.0-rc1", "sync/test/main", ""):
+            gh = FakeGitHub(["v1.1.0"], ["v1.2.0"])
+            with self.assertRaises(rn.Stop, msg=tag):
+                publish(gh, tag)
+            self.assertEqual(gh.log, [])
+
+
+class EveryOrder(unittest.TestCase):
+    """Tags are pushed while PRs merge, and the jobs they start run in any order, one at a time.
+
+    No order may put a note in the wrong release without a failed job saying so, not even after a person ran the
+    command that job printed. Tags on the default branch go up; a lower one comes from a maintenance branch."""
+
+    @staticmethod
+    def orders(n):
+        """Every order of n events and their n jobs: events keep their order, and a job follows its event."""
+
+        def walk(events, waiting):
+            if events == n and not waiting:
+                yield ()
+            if events < n:
+                for rest in walk(events + 1, waiting | {events}):
+                    yield (("event", events), *rest)
+            for job in waiting:
+                for rest in walk(events, waiting - {job}):
+                    yield (("job", job), *rest)
+
+        return list(walk(0, frozenset()))
+
+    def play(self, before, events, order):
+        """events: ("pr", kind) | ("tag", name) on main | ("hotfix", name) on a branch cut from the release below it."""
+        gh = FakeGitHub(["v1.3.0"], published=["v1.3.0"])
+        main, stops = set(), {}
+        for n, kind in enumerate(before, 1):
+            main.add(f"s{n}")
+            draft(gh, f"{kind}: x", n, f"s{n}", text=entry(n))
+        for step, i in order:
+            what, arg = events[i]
+            if step == "event" and what == "pr":
+                main.add(f"s{50 + i}")
+            elif step == "event":
+                below = ONE[0].sort([*gh.commits, arg])
+                gh.commits[arg] = set(main if what == "tag" else gh.commits[below[below.index(arg) - 1]])
+            elif what == "pr":
+                draft(gh, f"{arg}: x", 50 + i, f"s{50 + i}", text=entry(50 + i))
+            else:
+                self.publish(gh, arg, stops)
+        return gh, stops
+
+    @staticmethod
+    def publish(gh, tag, stops):
+        try:
+            publish(gh, tag)
+            stops.pop(tag, None)
+        except rn.Stop as e:
+            stops[tag] = str(e)
+
+    def check(self, gh, context):
+        noted = collections.Counter()
+        for tag, body in gh.published().items():
+            numbers = [int(n) for n in re.findall(r"^- .*\(#(\d+)\)$", body, re.M)]
+            noted.update(numbers)
+            for n in numbers:
+                self.assertIn(gh.merged[n], gh.commits[tag], f"#{n} is not in {tag}: {context}")
+            if body == "generated":  # then no note of a PR that this tag brought may be waiting elsewhere
+                older = set().union(*(c for t, c in gh.commits.items() if ONE[0].sort([t, tag])[0] == t and t != tag))
+                for n, sha in gh.merged.items():
+                    if sha in gh.commits[tag] - older:
+                        self.assertFalse(any(rn.has_entry(b, n) for b in [*gh.drafts().values(), *gh.published().values()]), (n, tag, context))
+        for body in gh.drafts().values():
+            noted.update(int(n) for n in re.findall(r"^- .*\(#(\d+)\)$", body, re.M))
+        self.assertLessEqual(max(noted.values(), default=0), 1, context)
+
+    def test_no_order_is_silently_wrong(self):
+        seen = collections.Counter()
+        tags = ("v1.3.1", "v1.4.0", "v2.0.0+7")
+        plans = [(("pr", a), ("tag", t), ("pr", b)) for t in tags for a in ("fix", "feat") for b in ("fix", "feat")]
+        plans += [(("tag", t), ("pr", "fix"), (kind, u), ("pr", "feat")) for t in tags for kind in ("tag", "hotfix")
+                  for u in ("v1.3.2", "v1.4.1", "v2.0.1") if kind == "hotfix" or ONE[0].sort([t, u]) == [t, u]]
+        for events in plans:
+            for order in self.orders(len(events)):
+                for before in ((), ("fix",), ("feat",), ("fix", "feat")):
+                    gh, stops = self.play(before, events, order)
+                    context = (before, events, order)
+                    self.check(gh, context)
+                    seen["stopped" if stops else "published"] += 1
+                    for tag in list(stops):  # a person re-runs the job, runs the first command it prints, and re-runs it
+                        self.publish(gh, tag, stops)
+                        self.check(gh, context)
+                        message = stops.get(tag, "")
+                        if m := re.search(r"gh release edit (\S+) --tag (\S+)", message):
+                            seen["followed the fix"] += 1
+                            draft_ = next(r for r in gh.releases() if r.draft and r.tag == m[1])
+                            gh.update(draft_, tag_name=m[2])
+                            self.publish(gh, tag, stops)
+                            self.check(gh, (context, message))
+        self.assertGreater(min(seen["stopped"], seen["published"], seen["followed the fix"]), 100, seen)
+
+    def test_a_tag_at_or_above_the_draft_never_needs_a_person(self):
+        for tag in ("v1.4.0", "v2.0.0", "v2.0.0+7"):
+            for after in itertools.product(("fix", "feat"), repeat=2):
+                events = (("tag", tag), ("pr", after[0]), ("pr", after[1]))
+                for order in self.orders(3):
+                    for before in (("feat",), ("fix", "feat")):
+                        gh, stops = self.play(before, events, order)
+                        self.assertEqual(stops, {})
+                        self.assertIn("(#1)", gh.published()[tag])
+
+
+class Prompt(unittest.TestCase):
+    def test_one_track_has_no_track_line(self):
+        text = rn.prompt(12, ONE, "")
+        self.assertIn(".release-notes/pr.diff", text)
+        self.assertIn("(#12)", text)
+        self.assertNotIn("TRACK", text)
+
+    def test_several_tracks(self):
+        text = rn.prompt(12, TWO, "Only mobile paths go to mobile-v.")
+        for want in ("TRACK: ", "`v`", "`mobile-v`", "Only mobile paths go to mobile-v."):
+            self.assertIn(want, text)
+        with self.assertRaises(rn.Stop):
+            rn.prompt(12, TWO, " ")
+
+    def test_an_entry_written_as_told_is_accepted(self):
+        for c in rn.CATEGORIES:
+            self.assertIn(c, rn.prompt(12, ONE, ""))
+
+
+GH = r"""#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+stdin = sys.stdin.read() if "--input" in a else ""
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(json.dumps([a, json.loads(stdin) if stdin else None]) + "\n")
+path = next((x for x in a if x.startswith("repos/")), "")
+if os.environ.get("FAKE_FAIL") and os.environ["FAKE_FAIL"] in " ".join(a):
+    print("gh: Server Error (HTTP 500)", file=sys.stderr); sys.exit(1)
+if "/tags" in path: print("v1.2.3\nv1.2.4\n" + os.environ.get("FAKE_TAG", ""))
+elif "/compare/" in path: print(os.environ.get("FAKE_COMPARE", "ahead"))
+elif "/pulls/" in path:
+    if path.endswith("/404"): print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
+    print("" if path.endswith("/9") else "sha" + path.rpartition("/")[2])
+elif "releases?" in path:
+    if not os.environ.get("FAKE_NO_DRAFT"): print(json.dumps({"id": 5, "tag": "v1.2.4", "draft": True, "body": os.environ.get("FAKE_BODY")}))
+    print(json.dumps({"id": 4, "tag": "v1.2.3", "draft": False, "body": "x"}))
+"""
+
+
+class CommandLine(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.bin = pathlib.Path(tmp.name)
+        gh = cls.bin / "gh"
+        gh.write_text(GH)
+        gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+
+    def run_cli(self, command, rc=0, **env):
+        env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_LOG": str(self.dir / "log"), "GH_REPO": "o/r", **env}
+        p = subprocess.run([sys.executable, str(ROOT / "release_notes.py"), command], cwd=self.dir, env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+        log = self.dir / "log"
+        return p.stdout + p.stderr, [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    PR = {"PR_NUMBER": "7", "PR_TITLE": "fix: $(touch pwned)", "MERGE_SHA": "abc", "TRACKS": "v0.1.0"}
+
+    def test_draft(self):
+        _, log = self.run_cli("draft", ENTRY=entry(), **self.PR)
+        self.assertFalse((self.dir / "pwned").exists())
+        args, payload = log[-1]
+        self.assertEqual(args, ["api", "-X", "POST", "repos/o/r/releases", "--input", "-"])
+        self.assertEqual((payload["tag_name"], payload["name"], payload["draft"]), ("v1.2.5", "v1.2.5", True))
+        self.assertIn("- Add thing (#7)", payload["body"])
+        for a, _ in log[:-1]:  # every list is read to the end: gh stops at 30 releases by default
+            if "compare" not in a[-1] and any("tags" in x or "releases" in x for x in a):
+                self.assertIn("--paginate", a)
+
+    def test_draft_stops_on_a_bad_or_empty_entry_before_any_call(self):
+        for text in ("", "CATEGORY: Bug Fixes\n::error::x"):  # GitHub empties an output that holds a secret
+            out, log = self.run_cli("draft", rc=1, ENTRY=text, **self.PR)
+            self.assertIn("release-entry.md", out)
+            self.assertEqual(log, [])
+            self.assertTrue(out.startswith("::error::"))
+
+    def test_draft_asks_whether_the_last_tag_has_the_pr(self):
+        for status, writes in (("behind", 0), ("identical", 0), ("ahead", 1), ("diverged", 1)):
+            (self.dir / "log").unlink(missing_ok=True)
+            _, log = self.run_cli("draft", ENTRY=entry(), FAKE_COMPARE=status, **self.PR)
+            self.assertIn(["api", "repos/o/r/compare/v1.2.4...abc", "-q", ".status"], [a for a, _ in log])
+            self.assertEqual(sum("-X" in a for a, _ in log), writes, status)
+        _, log = self.run_cli("draft", ENTRY=entry(), FAKE_TAG="v1.2.4+14", **self.PR)
+        self.assertIn("repos/o/r/compare/v1.2.4%2B14...abc", [a[1] for a, _ in log])
+
+    PUBLISH = {"TAG": "v1.2.4", "LATEST": "true", "GENERATE_NOTES": "true", "ASSETS": ""}
+
+    def test_publish_asks_whether_the_tag_has_each_noted_pr(self):
+        body = "- a (#5)\n- an issue (#404)\n- never merged (#9)\n  - see (#6)"
+        _, log = self.run_cli("publish", FAKE_BODY=body, FAKE_COMPARE="behind", **self.PUBLISH)
+        self.assertEqual([a[1] for a, _ in log if "/compare/" in a[1]], ["repos/o/r/compare/v1.2.4...sha5"])
+        self.assertEqual([a[1:] for a, _ in log if "/pulls/" in a[1]],  # an open PR has a merge_commit_sha too
+                         [[f"repos/o/r/pulls/{n}", "-q", "select(.merged_at) | .merge_commit_sha"] for n in (5, 404, 9)])
+        (self.dir / "log").unlink()
+        out, log = self.run_cli("publish", rc=1, FAKE_BODY=body, FAKE_COMPARE="ahead", **self.PUBLISH)
+        self.assertIn("#5", out)
+        self.assertFalse([a for a, _ in log if "-X" in a])
+        out, _ = self.run_cli("publish", rc=1, FAKE_BODY=body, FAKE_FAIL="/pulls/5", **self.PUBLISH)
+        self.assertIn("HTTP 500", out)
+
+    def test_generated_notes(self):
+        (self.dir / "assets").mkdir()
+        (self.dir / "assets" / "a.zip").write_text("x")
+        _, log = self.run_cli("publish", **{**self.PUBLISH, "TAG": "v1.3.0+1", "ASSETS": "assets"}, FAKE_TAG="v1.3.0+1", FAKE_NO_DRAFT="1")
+        self.assertEqual(log[-1][0], ["release", "create", "v1.3.0+1", "assets/a.zip", "--title", "v1.3.0+1", "--generate-notes",
+                                      "--notes-start-tag", "v1.2.4", "--latest=true", "--verify-tag", "-R", "o/r"])
+        _, log = self.run_cli("publish", **{**self.PUBLISH, "TAG": "v1.3.0+1", "LATEST": "false"}, FAKE_TAG="v1.3.0+1", FAKE_NO_DRAFT="1")
+        self.assertIn("--latest=false", log[-1][0])
+
+    def test_files_that_would_overwrite_each_other_stop(self):
+        for names in (("a/x.zip", "b/x.zip"), ("a#b.zip",)):
+            folder = self.dir / f"assets{len(names)}"
+            for name in names:
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                (folder / name).write_text("x")
+            _, log = self.run_cli("publish", rc=1, **{**self.PUBLISH, "ASSETS": folder.name})
+            self.assertEqual(log, [])
+
+    def test_publish(self):
+        (self.dir / "assets" / "sub").mkdir(parents=True)
+        (self.dir / "assets" / "sub" / "a.zip").write_text("x")
+        _, log = self.run_cli("publish", TAG="v1.2.4", LATEST="false", GENERATE_NOTES="true", ASSETS="assets")
+        self.assertEqual(log[-2][0], ["release", "upload", "v1.2.4", "assets/sub/a.zip", "--clobber", "-R", "o/r"])
+        self.assertEqual(log[-1], [["api", "-X", "PATCH", "repos/o/r/releases/5", "--input", "-"],
+                                   {"tag_name": "v1.2.4", "name": "v1.2.4", "draft": False, "make_latest": "false"}])
+
+    def test_publish_stops_when_the_named_files_are_missing(self):
+        out, log = self.run_cli("publish", rc=1, TAG="v1.2.4", LATEST="true", GENERATE_NOTES="true", ASSETS="assets")
+        self.assertIn("assets", out)
+        self.assertEqual(log, [])
+
+    def test_a_failed_read_is_not_an_empty_list(self):
+        for what in ("/tags", "releases?", "/compare/"):
+            out, _ = self.run_cli("draft", rc=1, FAKE_FAIL=what, ENTRY=entry(), **self.PR)
+            self.assertIn("HTTP 500", out)
+        self.assertNotIn("POST", (self.dir / "log").read_text())
+
+    def test_prompt_goes_to_the_step_output(self):
+        out = self.dir / "out"
+        self.run_cli("prompt", PR_NUMBER="7", TRACKS="v0.1.0", TRACK_GUIDE="", GITHUB_OUTPUT=str(out))
+        first, *body, last = out.read_text().splitlines()
+        self.assertEqual(first, f"text<<{last}")
+        self.assertIn("(#7)", "\n".join(body))
+
+
+if __name__ == "__main__":
+    unittest.main()

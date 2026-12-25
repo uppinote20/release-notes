@@ -1,0 +1,60 @@
+# Reusable workflow: publish the draft release that belongs to the pushed tag (see owner() in release_notes.py).
+# Call it from a workflow triggered by the tag push, after the repository's own build or deploy jobs.
+name: Publish release
+
+on:
+  workflow_call:
+    inputs:
+      artifacts:
+        description: Name of an artifact uploaded earlier in this run, or a glob such as "app-*" for several. Their files are attached.
+        type: string
+        default: ""
+      latest:
+        description: Whether the release may become the repository's "Latest" one. Only the highest tag of its prefix does.
+        type: boolean
+        default: true
+      generate-notes:
+        description: With no draft at all, create the release with GitHub's generated notes. false fails instead.
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Shared with the publish job in draft.yml, which rewrites the draft's whole body.
+    concurrency:
+      group: release-drafter-publish
+      queue: max
+    permissions:
+      contents: write
+      pull-requests: read # to check that the PRs in the draft are in the tag
+    steps:
+      # Before the scripts, so nothing a build put into the artifact can replace them.
+      - name: Download the files to attach
+        if: inputs.artifacts != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: ${{ inputs.artifacts }}
+          merge-multiple: true
+          path: assets
+
+      - name: Checkout this workflow's scripts, at the same commit as this file
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .release-notes
+          persist-credentials: false
+
+      - name: Publish the tag's draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          LATEST: ${{ inputs.latest }}
+          GENERATE_NOTES: ${{ inputs.generate-notes }}
+          ASSETS: ${{ inputs.artifacts != '' && 'assets' || '' }}
+        run: python3 -I .release-notes/release_notes.py publish

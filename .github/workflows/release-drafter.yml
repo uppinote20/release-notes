@@ -1,0 +1,19 @@
+# This repository's own release notes, written by the workflow file of the merged commit: a change to draft.yml is
+# exercised for real when its PR is merged, before the v1 tag moves to it.
+name: Release Notes Drafter
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+jobs:
+  notes:
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: ./.github/workflows/draft.yml
+    with:
+      tracks: v1.0.0
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

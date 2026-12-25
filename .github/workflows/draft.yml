@@ -1,0 +1,133 @@
+# Reusable workflow: when a PR is merged, add its release note entry to the draft of the next release.
+# github.* here is the caller's: its event, its repository, its token.
+#
+# The PR title, body and diff are untrusted. Claude reads them from files and writes the entry to a file; it has no
+# shell and no network tools, and its job's token can read and nothing more. The entry crosses to the job that edits
+# the draft as a string, never as files, and is checked there without AI. If the prompt is injected, the worst case is
+# one bad line in a draft a person reads before publishing.
+# PRs from forks get no entry: their runs have no secrets, so the notes job is skipped for them.
+name: Draft release notes
+
+on:
+  workflow_call:
+    inputs:
+      tracks:
+        description: >-
+          The first tag of each release track, separated by spaces. The letters are the tag prefix, the number is the
+          first version and its shape (3 or 4 parts): "v0.1.0", "0.1.0", "v0.1.0.0", "v0.1.0 mobile-v1.0.0".
+        type: string
+        default: v0.1.0
+      track-guide:
+        description: How to choose the tracks a PR belongs to. Required with more than one track.
+        type: string
+        default: ""
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  notes:
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      entry: ${{ steps.entry.outputs.entry }}
+    steps:
+      - name: Checkout the caller's repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout this workflow's scripts, at the same commit as this file
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .release-notes
+          persist-credentials: false
+
+      - name: Write the instructions
+        id: prompt
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TRACKS: ${{ inputs.tracks }}
+          TRACK_GUIDE: ${{ inputs.track-guide }}
+        run: python3 -I .release-notes/release_notes.py prompt
+
+      # In place of the scripts, so Claude sees the caller's files and these two only.
+      - name: Fetch the PR for Claude to read
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          rm -rf .release-notes release-entry.md && mkdir .release-notes # only an entry written now may be handed over
+          gh pr view "$PR_NUMBER" --json title,body,files -q '
+            "# \(.title)\n\n\(.body)\n\n## Changed files\n" + ([.files[] | "\(.path) (+\(.additions) -\(.deletions))"] | join("\n"))
+          ' > .release-notes/pr.md
+          if ! gh pr diff "$PR_NUMBER" > .release-notes/pr.diff; then # GitHub refuses very large diffs
+            echo "::warning::no diff for #$PR_NUMBER; the entry is written from its description and file list"
+            echo "The diff is not available. Go by pr.md and the files in the repository." > .release-notes/pr.diff
+          fi
+
+      - name: Write release note entry
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The job token: read-only, this repo only. No id-token, so no write-capable app token.
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: ${{ steps.prompt.outputs.text }}
+          # --tools leaves nothing else to call, and dontAsk denies what the rules do not name (the action may
+          # default to auto mode, where a classifier decides). Edit(...) is the rule that covers the Write tool.
+          # --setting-sources user: the repository's own .claude settings could add hooks, which are shell commands.
+          claude_args: >-
+            --model claude-sonnet-5-5 --max-turns 20 --permission-mode dontAsk --setting-sources user
+            --tools "Read,Grep,Glob,Write"
+            --allowedTools "Read(./**),Edit(./release-entry.md)"
+            --disallowedTools "Read(./.git/**)"
+
+      # An output, not an artifact: an artifact could carry files that replace the next job's scripts, and anyone can
+      # download one from a public repository. GitHub also drops an output that holds one of the run's secrets.
+      - name: Hand the entry over
+        id: entry
+        run: |
+          end="end-$(openssl rand -hex 16)"
+          { echo "entry<<$end"; head -c 20000 release-entry.md; echo; echo "$end"; } >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # This job reads the draft body, adds one entry and writes the whole body back, so it shares one queue with
+    # publish.yml and with any release job a repository still has of its own. Only this short job is serialized; the
+    # Claude job runs in parallel. queue: max because the default keeps one waiting job and cancels the others.
+    concurrency:
+      group: release-drafter-publish
+      queue: max
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout this workflow's scripts, at the same commit as this file
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .release-notes
+          persist-credentials: false
+
+      - name: Add the entry to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          TRACKS: ${{ inputs.tracks }}
+          ENTRY: ${{ needs.notes.outputs.entry }}
+        run: python3 -I .release-notes/release_notes.py draft

@@ -1,0 +1,13 @@
+name: Publish Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+" # not v1 or v1-rc, the tags callers use
+
+jobs:
+  release:
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: ./.github/workflows/publish.yml
