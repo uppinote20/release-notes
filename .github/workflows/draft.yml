@@ -67,7 +67,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          rm -rf .release-notes && mkdir .release-notes
+          rm -rf .release-notes release-entry.md && mkdir .release-notes # only an entry written now may be handed over
           gh pr view "$PR_NUMBER" --json title,body,files -q '
             "# \(.title)\n\n\(.body)\n\n## Changed files\n" + ([.files[] | "\(.path) (+\(.additions) -\(.deletions))"] | join("\n"))
           ' > .release-notes/pr.md
@@ -85,8 +85,9 @@ jobs:
           prompt: ${{ steps.prompt.outputs.text }}
           # --tools leaves nothing else to call, and dontAsk denies what the rules do not name (the action may
           # default to auto mode, where a classifier decides). Edit(...) is the rule that covers the Write tool.
+          # --setting-sources user: the repository's own .claude settings could add hooks, which are shell commands.
           claude_args: >-
-            --model claude-sonnet-5-5 --max-turns 20 --permission-mode dontAsk
+            --model claude-sonnet-5-5 --max-turns 20 --permission-mode dontAsk --setting-sources user
             --tools "Read,Grep,Glob,Write"
             --allowedTools "Read(./**),Edit(./release-entry.md)"
             --disallowedTools "Read(./.git/**)"

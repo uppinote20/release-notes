@@ -39,6 +39,7 @@ jobs:
   release:
     permissions:
       contents: write
+      pull-requests: read
     uses: uppinote20/release-notes/.github/workflows/publish.yml@v1
 ```
 
@@ -64,9 +65,10 @@ jobs:
     needs: build
     permissions:
       contents: write
+      pull-requests: read
     uses: uppinote20/release-notes/.github/workflows/publish.yml@v1
     with:
-      artifact: dist
+      artifacts: dist # or a glob, "app-*", when a matrix uploads one artifact per target
 ```
 
 ### Several products in one repository
@@ -83,7 +85,7 @@ Give each product its own tag prefix, and tell Claude how to choose:
 ```
 
 Call `publish.yml` from one workflow per prefix. For the product that should not become the repository's "Latest"
-release, set `latest: false`; with `generate-notes: false` a tag without a draft fails instead of getting notes
+release, set `latest: false` (GitHub still shows it as latest while it is the repository's only release); with `generate-notes: false` a tag without a draft fails instead of getting notes
 that list the other product's PRs.
 
 ## Which draft belongs to a tag
@@ -92,9 +94,16 @@ A draft belongs to the lowest tag whose version is the same or higher. A draft a
 next release. `+build` metadata does not count, so `v1.6.0+14` publishes the draft `v1.6.0`.
 
 So the draft's name may be a wrong guess: tag `v2.0.0` publishes the draft `v1.7.0`, and a PR merged after the tag
-starts a new draft whichever job runs first. One case needs a person: a tag *below* the draft's name. Rename the draft
-before you push the tag (`gh release edit v1.7.0 --tag v1.6.1 --title v1.6.1`). Otherwise the job fails, prints that
-command, and can be re-run after it.
+starts a new draft whichever job runs first.
+
+Before anything becomes public, the PRs listed in the draft are looked up: each must be in the tag, and not already in
+the tag below it when that one has no release yet. Otherwise the job fails and names them.
+
+The job also fails, and prints the command that fixes it, when no draft or more than one fits. The usual case is a tag
+*below* the draft's name. Rename the draft right before you push such a tag:
+`gh release edit v1.7.0 --tag v1.6.1 --title v1.6.1`.
+
+Only the highest tag of a prefix becomes "Latest", so a fix to an older line does not replace a newer release.
 
 A PR that is already inside the newest tag when its job runs is not added anywhere; the run shows a warning.
 

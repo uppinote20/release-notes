@@ -9,4 +9,5 @@ jobs:
   release:
     permissions:
       contents: write
+      pull-requests: read
     uses: ./.github/workflows/publish.yml

@@ -5,12 +5,12 @@ name: Publish release
 on:
   workflow_call:
     inputs:
-      artifact:
-        description: Name of an artifact uploaded earlier in this run. Its files are attached to the release.
+      artifacts:
+        description: Name of an artifact uploaded earlier in this run, or a glob such as "app-*" for several. Their files are attached.
         type: string
         default: ""
       latest:
-        description: Whether the release becomes the repository's "Latest" one.
+        description: Whether the release may become the repository's "Latest" one. Only the highest tag of its prefix does.
         type: boolean
         default: true
       generate-notes:
@@ -30,13 +30,15 @@ jobs:
       queue: max
     permissions:
       contents: write
+      pull-requests: read # to check that the PRs in the draft are in the tag
     steps:
       # Before the scripts, so nothing a build put into the artifact can replace them.
       - name: Download the files to attach
-        if: inputs.artifact != ''
+        if: inputs.artifacts != ''
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.artifact }}
+          pattern: ${{ inputs.artifacts }}
+          merge-multiple: true
           path: assets
 
       - name: Checkout this workflow's scripts, at the same commit as this file
@@ -54,5 +56,5 @@ jobs:
           TAG: ${{ github.ref_name }}
           LATEST: ${{ inputs.latest }}
           GENERATE_NOTES: ${{ inputs.generate-notes }}
-          ASSETS: ${{ inputs.artifact != '' && 'assets' || '' }}
+          ASSETS: ${{ inputs.artifacts != '' && 'assets' || '' }}
         run: python3 -I .release-notes/release_notes.py publish

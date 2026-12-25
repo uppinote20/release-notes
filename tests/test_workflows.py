@@ -25,7 +25,8 @@ class Shared(unittest.TestCase):
         self.assertEqual({name: FLOWS[name]["permissions"] for name in SHARED}, {"draft": {}, "publish": {}})
         self.assertEqual({k: j["permissions"] for k, j in FLOWS["draft"]["jobs"].items()},
                          {"notes": {"contents": "read", "pull-requests": "read"}, "publish": {"contents": "write"}})
-        self.assertEqual({k: j["permissions"] for k, j in FLOWS["publish"]["jobs"].items()}, {"publish": {"contents": "write"}})
+        self.assertEqual({k: j["permissions"] for k, j in FLOWS["publish"]["jobs"].items()},
+                         {"publish": {"contents": "write", "pull-requests": "read"}})
 
     def test_only_the_jobs_that_write_wait_in_the_queue(self):
         for name in SHARED:
@@ -47,8 +48,8 @@ class Shared(unittest.TestCase):
         step = next(s for s in FLOWS["draft"]["jobs"]["notes"]["steps"] if "claude-code-action" in s.get("uses", ""))
         args = shlex.split(step["with"]["claude_args"])
         got = dict(zip(args[::2], args[1::2]))
-        self.assertEqual({k: got[k] for k in ("--permission-mode", "--tools", "--allowedTools", "--disallowedTools")}, {
-            "--permission-mode": "dontAsk", "--tools": "Read,Grep,Glob,Write",
+        self.assertEqual({k: got[k] for k in ("--permission-mode", "--setting-sources", "--tools", "--allowedTools", "--disallowedTools")}, {
+            "--permission-mode": "dontAsk", "--setting-sources": "user", "--tools": "Read,Grep,Glob,Write",
             "--allowedTools": "Read(./**),Edit(./release-entry.md)", "--disallowedTools": "Read(./.git/**)"})
         self.assertEqual(step["with"]["github_token"], "${{ secrets.GITHUB_TOKEN }}")  # not the app's write token
 

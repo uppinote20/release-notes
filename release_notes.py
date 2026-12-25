@@ -53,6 +53,16 @@ class Track:
     def name(self, version: Version) -> str:
         return self.prefix + ".".join(map(str, version))
 
+    def sort(self, tags) -> list[str]:
+        """The tags of this track, lowest first: by version, then by +build metadata (none, then +9, then +14)."""
+
+        def key(tag: str):
+            build = tag.partition("+")[2]
+            parts = re.split(r"[.-]", build) if build else []
+            return self.version(tag), [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in parts]
+
+        return sorted((t for t in tags if self.version(t)), key=key)
+
 
 def track_of(tag: str) -> Track | None:
     m = RELEASE_TAG.fullmatch(tag)
@@ -78,18 +88,10 @@ def owner(version: Version, tag_versions) -> Version | None:
     """The rule for which tag a draft belongs to: the lowest tag at or above the draft's version.
 
     A draft above every tag has no owner yet: it collects notes for the next release. New drafts always start
-    above the newest tag, and tags are only ever added, so both jobs get the same answer whichever runs first.
+    above the newest tag, so both jobs get the same answer whichever runs first. Only a tag pushed below another one
+    can change the answer; publish() then finds that the draft's PRs are not in the tag.
     """
     return min((t for t in tag_versions if t >= version), default=None)
-
-
-def tag_versions(track: Track, tags: list[str]) -> dict[Version, str]:
-    """Version -> tag. Of the tags that differ only in +build metadata, the last build wins."""
-
-    def build(tag: str) -> list[tuple[int, int, str]]:
-        return [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.split(r"[.-]", tag.partition("+")[2])]
-
-    return {v: t for t in sorted(tags, key=build) if (v := track.version(t))}
 
 
 # --- The entry Claude wrote, and the draft's body ---
@@ -141,29 +143,75 @@ def parse_entry(lines: list[str], pr: int) -> Entry:
     return Entry(m[1], lines)
 
 
+def noted_prs(body: str) -> list[int]:
+    """The PRs whose entries are in the body: the reference that ends a top-level list line."""
+    return [int(m[1]) for line in body.splitlines() if (m := re.fullmatch(r"- .*\(#(\d+)\)\s*", line))]
+
+
 def has_entry(body: str, pr: int) -> bool:
-    return any(re.fullmatch(rf"- .*\(#{pr}\)\s*", line) for line in body.splitlines())
+    return pr in noted_prs(body)
+
+
+def code_blocks(lines: list[str]) -> list[int]:
+    """For each line, the number of the fenced code block it is in, or 0."""
+    blocks, count, fence = [], 0, ""
+    for line in lines:
+        m = re.match(r"\s*(`{3,}|~{3,})", line)
+        if fence:
+            blocks.append(count)
+            if m and m[1].startswith(fence) and line.strip() == m[1]:
+                fence = ""
+        elif m:
+            count, fence = count + 1, m[1]
+            blocks.append(count)
+        else:
+            blocks.append(0)
+    return blocks
+
+
+def after_last_item(lines: list[str], blocks: list[int], start: int, end: int) -> int | None:
+    """Where a list between start and end stops, including wrapped and indented lines. None when there is no list."""
+    at, in_list = None, False
+    for i in range(start, end):
+        if not lines[i].strip():
+            continue
+        wraps = lines[i][0].isspace() or (lines[i - 1].strip() and not blocks[i])
+        in_list = bool(not blocks[i] and re.match(r"\s{0,3}([-*+]|\d+[.)])\s+\S", lines[i])) or (in_list and wraps)
+        if in_list:
+            at = i + 1
+    while at and at < end and blocks[at] and blocks[at] == blocks[at - 1]:
+        at += 1  # never inside a code block
+    return at
 
 
 def insert_entry(body: str, entry: Entry) -> str:
-    """Add the entry under its category. Every other line of the body stays as it is."""
+    """Add the entry at the end of its category's list. What a person wrote stays, in its order."""
     if not body.strip():
         body = "## What's Changed"
-    out = body.replace("\r\n", "\n").rstrip().split("\n")
-    heads = [i for i, line in enumerate(out) if re.match(r"#{1,3} ", line)]
+    lines = body.replace("\r\n", "\n").rstrip().split("\n")
+    blocks = code_blocks(lines)
+    heads = [i for i, line in enumerate(lines) if not blocks[i] and re.match(r"#{1,3} ", line)]
+    closing = len(lines) - lines[-1].startswith("**Full Changelog**")  # GitHub's generated last line stays last
+
+    def put(at: int, new: list[str], gap: bool) -> str:
+        """Insert at `at`. With a gap, a blank line comes before; one always keeps the text after it apart."""
+        before, after = lines[:at], lines[at:]
+        while gap and before and not before[-1].strip():
+            before.pop()
+        gap_after = bool(after and after[0].strip())
+        return "\n".join(before + [""] * (gap and bool(before)) + new + [""] * gap_after + after) + "\n"
+
     for n, start in enumerate(heads):
-        if out[start].strip() == f"### {entry.category}":
-            end = heads[n + 1] if n + 1 < len(heads) else len(out)
-            # After the last list line, so a closing line such as "**Full Changelog**: ..." stays last.
-            items = [i for i in range(start + 1, end) if re.match(r"[-*] |\s+\S", out[i])]
-            at = items[-1] + 1 if items else start + 1
-            return "\n".join(out[:at] + entry.lines + out[at:]) + "\n"
+        if lines[start].strip() == f"### {entry.category}":
+            end = heads[n + 1] if n + 1 < len(heads) else closing
+            at = after_last_item(lines, blocks, start + 1, end)
+            if at:
+                return put(at, entry.lines, gap=False)
+            text = [i for i in range(start + 1, end) if lines[i].strip()]
+            return put(text[-1] + 1, entry.lines, gap=True) if text else put(start + 1, entry.lines, gap=False)
     later = [f"### {c}" for c in CATEGORIES[CATEGORIES.index(entry.category) + 1:]]
-    at = next((i for i in heads if out[i].strip() in later), None)
-    section = [f"### {entry.category}", *entry.lines]
-    if at is None:
-        return "\n".join(out + [""] + section) + "\n"
-    return "\n".join(out[:at] + section + [""] + out[at:]) + "\n"
+    at = next((i for i in heads if lines[i].strip() in later), closing)
+    return put(at, [f"### {entry.category}", *entry.lines], gap=True)
 
 
 # --- GitHub ---
@@ -203,6 +251,15 @@ class GitHub:
     def compare(self, base: str, head: str) -> str:
         return self._gh("api", f"repos/{self.repo}/compare/{urllib.parse.quote(base, safe='')}...{head}", "-q", ".status").strip()
 
+    def merge_commit(self, pr: int) -> str | None:
+        """None when the number is not a merged PR here: a person may have written the reference by hand."""
+        try:
+            return self._gh("api", f"repos/{self.repo}/pulls/{pr}", "-q", "select(.merged_at) | .merge_commit_sha").strip() or None
+        except Stop as e:
+            if "HTTP 404" in str(e):
+                return None
+            raise
+
     def create_draft(self, tag: str, body: str) -> None:
         self._gh("api", "-X", "POST", f"repos/{self.repo}/releases", "--input", "-",
                  payload={"tag_name": tag, "name": tag, "body": body, "draft": True})
@@ -222,6 +279,14 @@ class GitHub:
 # --- The two jobs ---
 
 
+def refs(prs: list[int]) -> str:
+    return ", ".join(f"#{pr}" for pr in prs)
+
+
+def in_tag(gh, tag: str, sha: str) -> bool:
+    return gh.compare(tag, sha) in ("behind", "identical")
+
+
 def next_version(track: Track, newest: Version | None, title: str) -> Version:
     """feat -> minor, anything else -> patch, no tag yet -> the track's first version.
 
@@ -237,19 +302,20 @@ def draft(gh, pr: int, title: str, sha: str, tracks: list[Track], entries: dict[
     tags, releases = gh.tags(), gh.releases()
     for track in tracks:
         if track in entries:
-            add_to_draft(gh, pr, title, sha, track, entries[track], tag_versions(track, tags), releases)
+            add_to_draft(gh, pr, title, sha, track, entries[track], track.sort(tags), releases)
 
 
-def add_to_draft(gh, pr, title, sha, track, entry, tags: dict[Version, str], releases: list[Release]) -> None:
-    newest = max(tags, default=None)
+def add_to_draft(gh, pr, title, sha, track, entry, tags: list[str], releases: list[Release]) -> None:
+    newest = tags[-1] if tags else None
     # A tag pushed right after the merge can be released before this job runs. Then the PR is already in it, and
     # the next draft would list it a second time.
-    if newest and gh.compare(tags[newest], sha) in ("behind", "identical"):
-        say("warning", f"#{pr} is already in tag {tags[newest]}; if its note is missing there, add it by hand")
+    if newest and in_tag(gh, newest, sha):
+        say("warning", f"#{pr} is already in tag {newest}; if its note is missing there, add it by hand")
         return
-    need = next_version(track, newest, title)
+    versions = [track.version(t) for t in tags]
+    need = next_version(track, versions[-1] if versions else None, title)
     # A draft that belongs to a pushed tag is about to be published without this PR, so only the others count.
-    collecting = {v: r for r in releases if r.draft and (v := track.version(r.tag)) and owner(v, tags) is None}
+    collecting = {v: r for r in releases if r.draft and (v := track.version(r.tag)) and owner(v, versions) is None}
     if not collecting:
         gh.create_draft(track.name(need), insert_entry("", entry))
         print(f"Created draft {track.name(need)}")
@@ -274,7 +340,10 @@ def publish(gh, tag: str, latest: bool, generate: bool, files: list[pathlib.Path
     track = track_of(tag)
     if not track:
         raise Stop(f"{tag!r} is not a release tag (<prefix>X.Y.Z), so there is nothing to publish")
-    version, tags, releases = track.version(tag), tag_versions(track, [*gh.tags(), tag]), gh.releases()
+    tags, releases = track.sort(gh.tags()), gh.releases()
+    if tag not in tags:  # publishing would make GitHub create it, at the tip of the default branch
+        raise Stop(f"Tag {tag} does not exist (any more)")
+    latest = latest and tag == tags[-1]  # not for a fix to an older line, or a job that finished late
 
     done = next((r for r in releases if not r.draft and r.tag == tag), None)
     if done:  # a re-run: the drafts that are left belong to later releases
@@ -283,28 +352,52 @@ def publish(gh, tag: str, latest: bool, generate: bool, files: list[pathlib.Path
         say("notice", f"{tag} is already published")
         return
 
-    drafts = [(v, r) for r in releases if r.draft and (v := track.version(r.tag))]
-    own = [(v, r) for v, r in drafts if owner(v, tags) == version]
-    own = [(v, r) for v, r in own if v == version] or own
-    if len(own) == 1:
-        release = own[0][1]
+    unreleased = set(tags) - {r.tag for r in releases if not r.draft}
+    below = next(reversed(tags[:tags.index(tag)]), None)  # the tag before this one
+    release = own_draft(track, tag, tags, [r for r in releases if r.draft])
+    if release:
+        # The draft's name can be wrong in ways the rule cannot see: a PR may have merged between the last commit of
+        # the release and its tag, the tag may be on another branch, or a person may have renamed the draft. What the
+        # draft lists is the fact that matters, so check it before anything becomes public.
+        commits = {pr: sha for pr in noted_prs(release.body) if (sha := gh.merge_commit(pr))}
+        if early := [pr for pr, sha in commits.items() if below in unreleased and in_tag(gh, below, sha)]:
+            raise Stop(f"Draft {release.tag} would be published as {tag}, but it lists PRs that are already in {below}, "
+                       f"which has no release yet: {refs(early)}. Publish {below} first, then re-run this job.")
+        if late := [pr for pr, sha in commits.items() if not in_tag(gh, tag, sha)]:
+            raise Stop("\n".join([
+                f"Draft {release.tag} would be published as {tag}, but it lists PRs that are not in that tag: {refs(late)}.",
+                "If the draft is this release's, delete those entries from it and re-run this job. Then re-run those PRs'",
+                "release notes runs, which add them to the next draft."]))
         if files:  # before the release is public, so nobody sees it without them
             gh.upload(release, files)
         gh.update(release, tag_name=tag, name=tag, draft=False, make_latest=str(latest).lower())
         print(f"Published draft {release.tag} as {tag}")
         return
-    if drafts:
-        name = track.name(version)
-        fixes = [f"  gh release edit {r.tag} --tag {name} --title {name}" for _, r in own or drafts]
-        raise Stop("\n".join([
-            f"No single draft belongs to {tag}, and guessing could publish another release's notes.",
-            "If one of these drafts holds its notes, rename it and re-run this job:", *fixes,
-            f"If {tag} has no notes of its own, create its release by hand."]))
     if not generate:
         raise Stop(f"There is no draft for {tag}, and this workflow is set not to generate notes")
-    previous = max((v for v in tags if v < version), default=None)
-    gh.create_generated(tag, tags.get(previous), latest, files)
+    gh.create_generated(tag, below, latest, files)
     print(f"Created {tag} with generated notes (no draft found)")
+
+
+def own_draft(track: Track, tag: str, tags: list[str], drafts: list[Release]) -> Release | None:
+    """The one draft that belongs to the tag, or None when no draft waits at all. Anything else needs a person."""
+    version, versions = track.version(tag), [track.version(t) for t in tags]
+    waiting = {r.tag: r for r in drafts if (t := track_of(r.tag)) and t.prefix == track.prefix}
+    owners = {name: owner(v, versions) for name in waiting if (v := track.version(name))}
+    own = [name for name, o in owners.items() if o == version]
+    own = [name for name in own if track.version(name) == version] or own
+    if len(own) == 1:
+        return waiting[own[0]]
+    if not waiting:
+        return None
+    free = own or [name for name, o in owners.items() if o is None]
+    message = [f"No single draft belongs to {tag}, and guessing could publish another release's notes.",
+               "Drafts: " + ", ".join(f"{d} (belongs to {track.name(o)})" if (o := owners.get(d)) else d for d in waiting) + "."]
+    if free:
+        name = track.name(version)
+        message += ["If one of these holds this release's notes, rename it and re-run this job:",
+                    *(f"  gh release edit {d} --tag {name} --title {name}" for d in free)]
+    raise Stop("\n".join([*message, f"If {tag} has no notes of its own, create its release by hand."]))
 
 
 # --- What the Claude job is told ---
@@ -360,6 +453,17 @@ def say(level: str, message: str) -> None:
     print(f"::{level}::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
 
+def files_in(folder: str) -> list[pathlib.Path]:
+    files = sorted(p for p in pathlib.Path(folder).rglob("*") if p.is_file())
+    if not files:
+        raise Stop(f"no files to attach in {folder}: is the name in `artifacts` right?")
+    names = [f.name for f in files]
+    # A release holds one file per name, and gh reads "file#label" and globs in what it is given.
+    if bad := sorted({n for n in names if names.count(n) > 1 or re.search(r"[#*?\[]", n)}):
+        raise Stop(f"cannot attach files with the same name or with # * ? [ in it: {bad}")
+    return files
+
+
 def main(argv: list[str]) -> None:
     env = os.environ
     match argv:
@@ -373,10 +477,7 @@ def main(argv: list[str]) -> None:
             entries = parse_entries(env["ENTRY"], tracks, pr)
             draft(GitHub(env["GH_REPO"]), pr, env["PR_TITLE"], env["MERGE_SHA"], tracks, entries)
         case ["publish"]:
-            folder = env.get("ASSETS", "")
-            files = sorted(p for p in pathlib.Path(folder).rglob("*") if p.is_file()) if folder else []
-            if folder and not files:
-                raise Stop(f"no files to attach in {folder}")
+            files = files_in(env["ASSETS"]) if env["ASSETS"] else []
             publish(GitHub(env["GH_REPO"]), env["TAG"], env["LATEST"] == "true", env["GENERATE_NOTES"] == "true", files)
         case _:
             sys.exit(__doc__)
