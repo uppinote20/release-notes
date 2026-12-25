@@ -364,6 +364,20 @@ class Publish(unittest.TestCase):
         del gh.commits["v1.6.0"]
         self.assertIn("(#1)", publish(gh, "v1.6.1").published()["v1.6.1"])
 
+    def test_abandoned_builds_are_named_in_full(self):
+        def abandoned():
+            gh = draft(FakeGitHub(["v1.5.0"], published=["v1.5.0"]), "feat: x", 1, "one", text=entry(1))
+            gh.commits |= {"v1.6.0+13": {"one"}, "v1.6.0+14": {"one"}, "v1.6.1": {"one", "two"}}
+            return gh
+
+        self.assertIn("abandoned: v1.6.0+13, v1.6.0+14.", self.stop(abandoned(), "v1.6.1"))
+        gh = abandoned()
+        gh._add("v1.6.1", True, entry(2))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            publish(gh, "v1.6.1")
+        self.assertIn("tag v1.6.0+13, v1.6.0+14.", out.getvalue())
+
     def test_notes_left_behind_by_an_abandoned_tag_are_pointed_out(self):
         gh = draft(FakeGitHub(["v1.5.0"], published=["v1.5.0"]), "feat: x", 1, "one", text=entry(1))
         gh.commits["v1.6.0"] = {"one"}

@@ -405,11 +405,15 @@ def own_draft(track: Track, tag: str, tags: list[str], releases: list[Release]) 
     owners = {name: owner(v, versions) for name in waiting if (v := track.version(name))}
     # Drafts of other tags that have no release: their job is still to come, or it failed for good.
     held = {name: o for name, o in owners.items() if o and o != version and o not in released}
+
+    def builds(version: Version) -> str:  # every tag of it, with its +build: those are the names a person can delete
+        return ", ".join(t for t in tags if track.version(t) == version)
+
     own = [name for name, o in owners.items() if o == version]
     own = [name for name in own if track.version(name) == version] or own
     if len(own) == 1:
         for name in (n for n, o in held.items() if o < version):
-            say("warning", f"Draft {name} still waits for tag {track.name(held[name])}. If that tag was abandoned, its notes are "
+            say("warning", f"Draft {name} still waits for tag {builds(held[name])}. If that tag was abandoned, its notes are "
                            f"missing from {tag}: move them by hand, then delete the draft and the tag")
         return waiting[own[0]]
     if not waiting:
@@ -421,7 +425,7 @@ def own_draft(track: Track, tag: str, tags: list[str], releases: list[Release]) 
                     *(f"  gh release edit {d} --tag {track.name(version)} --title {track.name(version)}" for d in free)]
     if held:
         message += ["Some of them wait for a tag that has no release yet. Publish that one first, or delete the tag if it was "
-                    "abandoned: " + ", ".join(sorted({track.name(o) for o in held.values()})) + ". Then re-run this job."]
+                    "abandoned: " + ", ".join(builds(o) for o in sorted(set(held.values()))) + ". Then re-run this job."]
     message += [f"If {tag} has no notes of its own, create its release by hand. Delete a draft nobody needs."]
     raise Stop("\n".join(message))
 
