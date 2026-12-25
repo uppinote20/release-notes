@@ -271,7 +271,11 @@ class GitHub:
                  payload={"tag_name": tag, "name": tag, "body": body, "draft": True})
 
     def update(self, release: Release, **fields) -> None:
-        self._gh("api", "-X", "PATCH", f"repos/{self.repo}/releases/{release.id}", "--input", "-", payload=fields)
+        # Always with the tag: the API takes it away from a draft when a change does not name it.
+        self._patch(release.id, {"tag_name": release.tag, **fields})
+
+    def _patch(self, release_id: int, payload: dict) -> None:
+        self._gh("api", "-X", "PATCH", f"repos/{self.repo}/releases/{release_id}", "--input", "-", payload=payload)
 
     def upload(self, release: Release, files: list[pathlib.Path]) -> None:
         self._gh("release", "upload", release.tag, *map(str, files), "--clobber", "-R", self.repo)

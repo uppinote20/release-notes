@@ -24,8 +24,8 @@ TWO = rn.parse_tracks("v0.1.0 mobile-v1.0.0")
 OLD = "## What's Changed\n\n### Bug Fixes\n- old fix (#1)\n"
 
 
-class FakeGitHub:
-    """Tags with the commits they contain, and releases. Same methods as rn.GitHub."""
+class FakeGitHub(rn.GitHub):
+    """Tags with the commits they contain, and releases. Same methods as rn.GitHub, without gh."""
 
     def __init__(self, tags=(), drafts=(), published=()):
         self.commits = {t: set() for t in tags}
@@ -59,12 +59,13 @@ class FakeGitHub:
         self.log.append(("create", tag))
         self._add(tag, True, body)
 
-    def update(self, release, **fields):
-        self.log.append(("update", release.tag, fields))
-        i = next(i for i, r in enumerate(self.all) if r.id == release.id)
-        names = {"tag_name": "tag", "draft": "draft", "body": "body"}
+    def _patch(self, release_id, payload):
+        """Like the API: a payload without tag_name takes the tag away from a draft."""
+        i = next(i for i, r in enumerate(self.all) if r.id == release_id)
         old = self.all[i]
-        self.all[i] = rn.Release(**{**old.__dict__, **{names[k]: v for k, v in fields.items() if k in names}})
+        self.log.append(("update", old.tag, payload))
+        self.all[i] = rn.Release(id=old.id, tag=payload.get("tag_name", f"untagged-{old.id}"),
+                                 draft=payload.get("draft", old.draft), body=payload.get("body", old.body))
 
     def upload(self, release, files):
         self.log.append(("upload", release.tag, [f.name for f in files]))
@@ -242,7 +243,7 @@ class Draft(unittest.TestCase):
     def test_a_lower_need_keeps_the_draft_name(self):
         gh = draft(FakeGitHub(["v1.2.3"], ["v1.3.0"]))
         self.assertEqual(list(gh.drafts()), ["v1.3.0"])
-        self.assertEqual(set(gh.log[0][2]), {"body"})
+        self.assertEqual(gh.log[0][2].keys() - {"body"}, {"tag_name"})
 
     def test_a_pr_already_in_the_last_tag_is_not_added(self):
         gh = FakeGitHub(["v1.2.3"], ["v1.2.4"])
@@ -609,7 +610,7 @@ elif "/pulls/" in path:
     if path.endswith("/404"): print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
     print("" if path.endswith("/9") else "sha" + path.rpartition("/")[2])
 elif "releases?" in path:
-    if not os.environ.get("FAKE_NO_DRAFT"): print(json.dumps({"id": 5, "tag": "v1.2.4", "draft": True, "body": os.environ.get("FAKE_BODY")}))
+    if not os.environ.get("FAKE_NO_DRAFT"): print(json.dumps({"id": 5, "tag": os.environ.get("FAKE_DRAFT_TAG", "v1.2.4"), "draft": True, "body": os.environ.get("FAKE_BODY")}))
     print(json.dumps({"id": 4, "tag": "v1.2.3", "draft": False, "body": "x"}))
 """
 
@@ -648,6 +649,12 @@ class CommandLine(unittest.TestCase):
         for a, _ in log[:-1]:  # every list is read to the end: gh stops at 30 releases by default
             if "compare" not in a[-1] and any("tags" in x or "releases" in x for x in a):
                 self.assertIn("--paginate", a)
+
+    def test_an_update_names_the_drafts_tag(self):
+        _, log = self.run_cli("draft", ENTRY=entry(), FAKE_DRAFT_TAG="v1.2.5", **self.PR)
+        args, payload = log[-1]
+        self.assertEqual(args[:4], ["api", "-X", "PATCH", "repos/o/r/releases/5"])
+        self.assertEqual((payload.keys(), payload["tag_name"]), ({"body", "tag_name"}, "v1.2.5"))
 
     def test_draft_stops_on_a_bad_or_empty_entry_before_any_call(self):
         for text in ("", "CATEGORY: Bug Fixes\n::error::x"):  # GitHub empties an output that holds a secret
