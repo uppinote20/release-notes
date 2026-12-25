@@ -58,6 +58,8 @@ class Shared(unittest.TestCase):
         steps = FLOWS["publish"]["jobs"]["publish"]["steps"]
         self.assertIn("download-artifact@", steps[0]["uses"])
         self.assertEqual(steps[0]["with"]["path"], "assets")
+        # One folder per artifact: merged, files of the same name would replace each other before the script can tell.
+        self.assertNotIn("merge-multiple", steps[0]["with"])
         self.assertEqual(steps[1]["with"]["path"], ".release-notes")
 
     def test_scripts_come_from_the_workflows_own_commit(self):
