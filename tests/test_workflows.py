@@ -1,0 +1,114 @@
+"""Properties of the workflow files that a run would only show after the fact."""
+from __future__ import annotations
+
+import pathlib
+import re
+import unittest
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+FILES = {p.stem: p.read_text() for p in (ROOT / ".github/workflows").glob("*.yml")}
+FLOWS = {name: yaml.safe_load(text) for name, text in FILES.items()}
+QUEUE = {"group": "release-drafter-publish", "queue": "max"}
+SHARED = ("draft", "publish")
+
+
+def on(flow):
+    return flow[True]  # YAML 1.1 reads the key `on` as true
+
+
+class Shared(unittest.TestCase):
+    def test_permissions_are_the_least_each_job_needs(self):
+        self.assertEqual({name: FLOWS[name]["permissions"] for name in SHARED}, {"draft": {}, "publish": {}})
+        self.assertEqual({k: j["permissions"] for k, j in FLOWS["draft"]["jobs"].items()},
+                         {"notes": {"contents": "read", "pull-requests": "read"}, "publish": {"contents": "write"}})
+        self.assertEqual({k: j["permissions"] for k, j in FLOWS["publish"]["jobs"].items()}, {"publish": {"contents": "write"}})
+
+    def test_only_the_jobs_that_write_wait_in_the_queue(self):
+        for name in SHARED:
+            self.assertNotIn("concurrency", FLOWS[name])
+            for job, spec in FLOWS[name]["jobs"].items():
+                self.assertEqual(spec.get("concurrency"), QUEUE if job == "publish" else None, (name, job))
+
+    def test_claude_runs_only_for_merged_prs_of_the_repository_itself(self):
+        cond = FLOWS["draft"]["jobs"]["notes"]["if"]
+        self.assertIn("pull_request.merged == true && ", cond)
+        self.assertIn("head.repo.full_name == github.repository", cond)
+
+    def test_the_claude_token_reaches_the_claude_step_only(self):
+        self.assertEqual(FILES["draft"].count("secrets.CLAUDE_CODE_OAUTH_TOKEN"), 1)
+        self.assertNotIn("CLAUDE", FILES["publish"])
+        self.assertTrue(on(FLOWS["draft"])["workflow_call"]["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["required"])
+
+    def test_scripts_come_from_the_workflows_own_commit(self):
+        for name in SHARED:
+            for job, spec in FLOWS[name]["jobs"].items():
+                own = [s["with"] for s in spec["steps"] if s.get("with", {}).get("path") == ".release-notes"]
+                self.assertEqual([(w["repository"], w["ref"]) for w in own],
+                                 [("${{ job.workflow_repository }}", "${{ job.workflow_sha }}")], (name, job))
+
+
+class Everywhere(unittest.TestCase):
+    def steps(self):
+        for name, flow in FLOWS.items():
+            for job in flow["jobs"].values():
+                for step in job.get("steps", []):
+                    yield name, step
+
+    def test_actions_are_pinned_and_leave_no_token_behind(self):
+        for name, step in self.steps():
+            if "uses" in step:
+                self.assertRegex(step["uses"], r"@[0-9a-f]{40}$", name)
+                if "checkout@" in step["uses"]:
+                    self.assertIs(step["with"]["persist-credentials"], False, name)
+
+    def test_no_expression_is_pasted_into_a_script(self):
+        for name, step in self.steps():
+            self.assertNotIn("${{", step.get("run", ""), name)
+
+    def test_every_variable_the_script_reads_is_set(self):
+        reads = {"prompt": {"PR_NUMBER", "TRACKS", "TRACK_GUIDE"},
+                 "draft": {"GH_TOKEN", "GH_REPO", "PR_NUMBER", "PR_TITLE", "MERGE_SHA", "TRACKS"},
+                 "publish": {"GH_TOKEN", "GH_REPO", "TAG", "LATEST", "GENERATE_NOTES", "ASSETS"}}
+        found = {}
+        for _, step in self.steps():
+            if m := re.search(r"release_notes\.py (\w+)", step.get("run", "")):
+                found[m[1]] = set(step["env"])
+        self.assertEqual(found, reads)
+
+
+class Callers(unittest.TestCase):
+    """This repository's own callers and the README's examples must fit the shared workflows."""
+
+    def callers(self):
+        for name in ("release-drafter", "release"):
+            for job in FLOWS[name]["jobs"].values():
+                yield name, job
+        for block in re.findall(r"```yaml\n(.*?)```", (ROOT / "README.md").read_text(), re.S):
+            if block.startswith(" "):
+                block = "jobs:\n  notes:\n    permissions: {contents: write, pull-requests: read}\n" + block + \
+                        "    secrets: {CLAUDE_CODE_OAUTH_TOKEN: x}\n"
+            for job in yaml.safe_load(block)["jobs"].values():
+                if "uses" in job:
+                    yield "README", job
+
+    def test_inputs_secrets_and_permissions(self):
+        seen = set()
+        for where, job in self.callers():
+            called = re.search(r"/\.github/workflows/(\w+)\.yml(@v1)?$", job["uses"])[1]
+            call = on(FLOWS[called])["workflow_call"]
+            seen.add((where, called))
+            self.assertLessEqual(set(job.get("with", {})), set(call["inputs"]), where)
+            self.assertEqual(set(job.get("secrets", {})), set(call.get("secrets", {})), where)
+            need = {}
+            for inner in FLOWS[called]["jobs"].values():
+                for scope, level in inner["permissions"].items():
+                    need[scope] = max(level, need.get(scope, ""))  # "write" > "read"
+            self.assertEqual(job["permissions"], need, where)
+            self.assertNotIn("concurrency", job, "a caller in the queue would wait for its own inner job")
+        self.assertEqual(seen, {("release-drafter", "draft"), ("release", "publish"), ("README", "draft"), ("README", "publish")})
+
+
+if __name__ == "__main__":
+    unittest.main()

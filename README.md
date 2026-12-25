@@ -1,2 +1,118 @@
 # release-notes
-Reusable GitHub Actions workflows for release notes: one entry per merged PR, published with the tag it belongs to
+
+Two reusable GitHub Actions workflows that keep a repository's release notes:
+
+- **`draft.yml`**: when a PR is merged, Claude writes one release note entry for it, and the entry is added to the
+  draft of the next release.
+- **`publish.yml`**: when a release tag is pushed, the draft that belongs to that tag is published under it.
+
+## Use
+
+`.github/workflows/release-drafter.yml` needs the secret `CLAUDE_CODE_OAUTH_TOKEN`:
+
+```yaml
+name: Release Notes Drafter
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+jobs:
+  notes:
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: uppinote20/release-notes/.github/workflows/draft.yml@v1
+    with:
+      tracks: v0.1.0
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+```
+
+`.github/workflows/release.yml`:
+
+```yaml
+name: Publish Release
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  release:
+    permissions:
+      contents: write
+    uses: uppinote20/release-notes/.github/workflows/publish.yml@v1
+```
+
+`tracks` is the first tag the repository should get. Its letters are the tag prefix, and its number is the first
+version and how many parts versions have: `0.1.0` for tags without a prefix, `v0.1.0.0` for a fork that tracks an
+upstream X.Y.Z plus its own build number.
+
+### Files, builds and checks
+
+Keep the repository's own jobs, and call `publish.yml` after them. Files travel as an artifact of the same run:
+
+```yaml
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/*
+  release:
+    needs: build
+    permissions:
+      contents: write
+    uses: uppinote20/release-notes/.github/workflows/publish.yml@v1
+    with:
+      artifact: dist
+```
+
+### Several products in one repository
+
+Give each product its own tag prefix, and tell Claude how to choose:
+
+```yaml
+    uses: uppinote20/release-notes/.github/workflows/draft.yml@v1
+    with:
+      tracks: v0.1.0 mobile-v1.0.0
+      track-guide: |
+        - Files under mobile/ belong to `mobile-v`, everything else to `v`.
+        - A PR that changes both gets one entry in each.
+```
+
+Call `publish.yml` from one workflow per prefix. For the product that should not become the repository's "Latest"
+release, set `latest: false`; with `generate-notes: false` a tag without a draft fails instead of getting notes
+that list the other product's PRs.
+
+## Which draft belongs to a tag
+
+A draft belongs to the lowest tag whose version is the same or higher. A draft above every tag collects notes for the
+next release. `+build` metadata does not count, so `v1.6.0+14` publishes the draft `v1.6.0`.
+
+So the draft's name may be a wrong guess: tag `v2.0.0` publishes the draft `v1.7.0`, and a PR merged after the tag
+starts a new draft whichever job runs first. One case needs a person: a tag *below* the draft's name. Rename the draft
+before you push the tag (`gh release edit v1.7.0 --tag v1.6.1 --title v1.6.1`). Otherwise the job fails, prints that
+command, and can be re-run after it.
+
+A PR that is already inside the newest tag when its job runs is not added anywhere; the run shows a warning.
+
+## Versions
+
+`feat` PR titles raise the minor version and all others the patch version; with 4 parts only the last part moves.
+
+`v1` moves to each compatible release, and every caller picks it up at once. `v1-rc` is a candidate under test: do not
+depend on it. Pin a `v1.x.y` tag or a commit to update by hand.
+
+## Develop
+
+```
+python3 -m unittest discover -b -s tests   # needs PyYAML
+scripts/release.py --rc                    # point v1-rc at this pushed commit
+scripts/release.py v1.2.0                  # tag the tip of main and move v1 to it
+scripts/release.py --rollback v1.1.0       # move v1 back
+```
+
+Whoever can move `v1` can run code with write access in every repository that calls it, so only repository admins may
+create or move `v*` tags.
