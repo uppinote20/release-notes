@@ -4,7 +4,7 @@ name: Release Notes Drafter
 
 on:
   push:
-    branches: [main]
+    branches: [e2e/forks]
 
 jobs:
   notes:
@@ -13,6 +13,6 @@ jobs:
       pull-requests: read
     uses: ./.github/workflows/draft.yml
     with:
-      tracks: v1.0.0
+      tracks: e2e-v0.0.1
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
