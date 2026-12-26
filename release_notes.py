@@ -95,7 +95,8 @@ def parse_track_paths(text: str, tracks: list[Track]) -> dict[str, Track | None]
             raise Stop(f"track-paths: {line.strip()!r} is not '<prefix>: <paths>' with a prefix of {list(names)}")
         for word in m[2].split():
             path = word.rstrip("/")
-            if not path or path.startswith(("/", "./")) or "*" in path:
+            # Any other spelling, such as a//b, exists on disk but never equals the path of a file.
+            if path.startswith("/") or "*" in path or path != str(pathlib.PurePosixPath(path)):
                 raise Stop(f"track-paths: {word!r} is not a file or folder such as docs/, from the top of the repository")
             if path in paths:
                 raise Stop(f"track-paths: {word!r} is there twice")
@@ -182,12 +183,12 @@ def parse_entry(lines: list[str], pr: int) -> Entry:
 
 def noted_prs(body: str) -> list[int]:
     """The PRs whose entries are in the body: the reference that ends a top-level list line."""
-    return [int(m[1]) for line in body.splitlines() if (m := re.fullmatch(r"- .*\(#(\d+)\)\s*", line))]
+    return [int(m[1]) for line in body.split("\n") if (m := re.fullmatch(r"- .*\(#(\d+)\)\s*", line))]
 
 
 def referenced_prs(body: str) -> list[int]:
     """Every PR a top-level list line gives in parentheses, however a person has rewritten it: (#1, #50), (#50)."""
-    items = [line for line in body.splitlines() if re.match(r"[-*+] ", line)]
+    items = [line for line in body.split("\n") if re.match(r"[-*+] ", line)]
     return sorted({int(n) for line in items for group in re.findall(r"\(([^()]*)\)", line) for n in re.findall(r"#(\d+)", group)})
 
 

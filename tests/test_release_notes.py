@@ -160,6 +160,7 @@ class TrackPaths(unittest.TestCase):
             "a track without a path": "sun/v: sun/", "an unknown track": good + "door/v: door/", "no path": good + "none:",
             "not a line of the list": good + "docs/", "a path twice": good + "none: docs/ docs", "a path in two lines": good + "none: sun/",
             "a glob": good + "none: docs/**", "a path from the root": good + "none: /docs", "a dot path": good + "none: ./docs",
+            "two slashes": good + "none: a//b", "a dot inside": good + "none: a/./b", "a dot at the end": good + "none: a/.",
         }.items():
             with self.assertRaises(rn.Stop, msg=name):
                 rn.parse_track_paths(text, APPS)
@@ -255,6 +256,11 @@ class Body(unittest.TestCase):
     def test_an_empty_section(self):
         self.assertEqual(rn.insert_entry("### New Features\n\n### Bug Fixes\n- b (#2)", self.E),
                          "### New Features\n- Add (#7)\n  - detail\n\n### Bug Fixes\n- b (#2)\n")
+
+
+    def test_references_are_found_past_odd_line_breaks(self):
+        body = "- a\u2028b (#5)\r\n- c\x85d (#6, #7)\r\n"
+        self.assertEqual((rn.noted_prs(body), rn.referenced_prs(body)), ([5], [5, 6, 7]))
 
 
 class Draft(unittest.TestCase):
