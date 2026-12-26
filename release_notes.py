@@ -15,6 +15,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, replace
@@ -186,7 +187,7 @@ def parse_entry(lines: list[str], pr: int) -> Entry:
 def credit(entry: Entry, pr: int, login: str) -> None:
     """Name the author in the entry's summary line, before the reference that has to stay at its end."""
     reference = f"(#{pr})"
-    entry.lines[0] = f"{entry.lines[0].rstrip().removesuffix(reference)}by @{login} {reference}"
+    entry.lines[0] = f"{entry.lines[0].rstrip().removesuffix(reference).rstrip()} by @{login} {reference}"
 
 
 def noted_prs(body: str) -> list[int]:
@@ -240,7 +241,9 @@ def insert_entry(body: str, entry: Entry) -> str:
     """Add the entry to its category, and the line for a new contributor below all categories."""
     later = [f"### {c}" for c in CATEGORIES[CATEGORIES.index(entry.category) + 1:]]
     body = insert_under([f"### {entry.category}"], entry.lines, body.strip() and body or "## What's Changed", later + NEWCOMERS)
-    return insert_under(NEWCOMERS, [entry.newcomer], body, []) if entry.newcomer else body
+    if not entry.newcomer or entry.newcomer in body:  # there already when a person deleted just the entry
+        return body
+    return insert_under(NEWCOMERS, [entry.newcomer], body, [])
 
 
 def insert_under(headings: list[str], new: list[str], body: str, later: list[str]) -> str:
@@ -287,6 +290,7 @@ class Release:
 class Pull:
     title: str
     sha: str  # the commit that its merge left on the branch
+    merged: str  # when, as GitHub writes it: later times compare as greater
     outsider: str = ""  # its author, when it came from a fork
 
 
@@ -317,19 +321,24 @@ class GitHub:
         return [Release(**{**row, "body": row["body"] or ""}) for row in map(json.loads, rows)]
 
     def pull(self, pr: int) -> Pull:
-        jq = "{title, sha: .merge_commit_sha, author: .user.login, home: .head.repo.full_name} | tojson"
+        jq = "{title, sha: .merge_commit_sha, merged: .merged_at, author: .user.login, home: .head.repo.full_name} | tojson"
         row = json.loads(self._gh("api", f"repos/{self.repo}/pulls/{pr}", "-q", jq))
-        # No home: the fork is deleted by now. No author: the account is.
-        return Pull(row["title"], row["sha"], "" if row["home"] == self.repo else row["author"] or "")
+        # No home: the fork is deleted by now. GitHub shows a deleted account as the user "ghost".
+        inside = row["home"] == self.repo or row["author"] == "ghost"
+        return Pull(row["title"], row["sha"], row["merged"], "" if inside else row["author"])
 
     def pull_merged_as(self, sha: str) -> int | None:
-        """The PR whose merge made this commit. GitHub also lists PRs that merely contain it."""
-        rows = self._list(f"commits/{sha}/pulls", '.[] | select(.merged_at) | "\\(.number) \\(.merge_commit_sha)"')
-        return next((int(number) for number, made in map(str.split, rows) if made == sha), None)
+        """The PR whose merge made this commit. GitHub also lists PRs that merely contain it, and in a fork those of
+        the repository it was forked from."""
+        jq = '.[] | select(.merged_at) | "\\(.number) \\(.merge_commit_sha) \\(.base.repo.full_name)"'
+        rows = map(str.split, self._list(f"commits/{sha}/pulls", jq))
+        return next((int(number) for number, made, repo in rows if (made, repo) == (sha, self.repo)), None)
 
-    def merged_prs_by(self, login: str) -> list[int]:
-        jq = ".[] | select(.pull_request.merged_at) | .number"
-        return list(map(int, self._list(f"issues?creator={login}&state=closed", jq)))
+    def merges_of(self, login: str) -> list[str]:
+        """When each merged PR of this author was merged."""
+        # Not the list of issues, which has a filter for the author: pull-requests: read does not cover it.
+        rows = map(str.split, self._list("pulls?state=closed", '.[] | select(.merged_at) | "\\(.user.login) \\(.merged_at)"'))
+        return [merged for author, merged in rows if author == login]
 
     def changed_files(self, pr: int) -> list[list[str]]:
         """The path of each file in the PR, and its old path when it was moved."""
@@ -419,9 +428,18 @@ def choose_tracks(gh, pr: int, paths: dict[str, Track | None], tracks: list[Trac
     return chosen
 
 
+def find_pull(gh, sha: str) -> int | None:
+    """The PR that this push merged. GitHub can need a few seconds to know, so only a lasting "none" counts."""
+    for wait in (0, 3, 7, 15):
+        time.sleep(wait)
+        if pr := gh.pull_merged_as(sha):
+            return pr
+    return None
+
+
 def draft(gh, pr: int, pull: Pull, tracks: list[Track], entries: dict[Track, Entry]) -> None:
     if re.fullmatch(r"[A-Za-z0-9-]+", pull.outsider):
-        first = set(gh.merged_prs_by(pull.outsider)) <= {pr}
+        first = not any(merged < pull.merged for merged in gh.merges_of(pull.outsider))
         for entry in entries.values():
             credit(entry, pr, pull.outsider)
             if first:
@@ -496,7 +514,8 @@ def publish(gh, tag: str, latest: bool, generate: bool, files: list[pathlib.Path
         if late := [pr for pr, sha in commits.items() if not in_tag(gh, tag, sha)]:
             raise Stop("\n".join([
                 f"Draft {release.tag} would be published as {tag}, but it lists PRs that are not in that tag: {refs(late)}.",
-                "If the draft is this release's, delete those entries from it and re-run this job. Then re-run those PRs'",
+                "If the draft is this release's, delete those entries from it, and their authors from New Contributors.",
+                "Re-run this job, and then those PRs'",
                 "release notes runs, which add them to the next draft. If the tag does have the change, under another",
                 f"commit, take the reference out of the parentheses: cherry-picked from #{late[0]}."]))
         name = release.tag
@@ -637,7 +656,7 @@ def main(argv: list[str]) -> None:
     match argv:
         case ["prompt"]:
             gh, tracks, paths = GitHub(env["GH_REPO"]), parse_tracks(env["TRACKS"]), None
-            pr = int(env["PR_NUMBER"] or 0) or gh.pull_merged_as(env["SHA"])  # a push does not name the PR
+            pr = int(env["PR_NUMBER"] or 0) or find_pull(gh, env["SHA"])  # a push does not name the PR
             output = f"pr={pr}\n" if pr else ""
             if not pr:
                 say("notice", f"{env['SHA'][:7]} is not the merge of a PR, so there is no release note to write")

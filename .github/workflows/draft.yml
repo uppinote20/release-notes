@@ -5,7 +5,7 @@
 # shell and no network tools, and its job's token can read and nothing more. The entry crosses to the job that edits
 # the draft as a string, never as files, and is checked there without AI. If the prompt is injected, the worst case is
 # one bad line in a draft a person reads before publishing.
-# Call it on push: a merge is a push by the person who merged, so it has the secrets, whoever wrote the PR. On
+# Call it on push: a merge is a push by the person who merged, so the run has the secrets, whoever wrote the PR. On
 # pull_request the run of a fork's PR has none, and public repositories block pull_request_target. Either way only
 # merged code is checked out, and nothing in it is run.
 # vars.LIGHT_RUNNER is the caller's variable: see "Which runner" in the README.
@@ -102,7 +102,12 @@ jobs:
       - name: Install Claude Code
         if: steps.prompt.outputs.tracks != 'none'
         shell: bash
-        run: curl -fsSL --retry 3 https://claude.ai/install.sh | bash -s -- 2.1.345
+        run: |
+          for try in 1 2 3; do
+            curl -fsSL https://claude.ai/install.sh | bash -s -- 2.1.345 && exit 0
+            sleep 5
+          done
+          exit 1
 
       # --tools leaves nothing else to call, and dontAsk denies what the rules do not name. Edit(...) is the rule that
       # covers the Write tool. The other two keep the repository's own files from running anything: its .claude settings
@@ -115,6 +120,7 @@ jobs:
           PROMPT: ${{ steps.prompt.outputs.text }}
           DISABLE_AUTOUPDATER: "1"
         run: |
+          unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN # one from a runner of the caller's own would win over the token
           end="end-$(openssl rand -hex 16)"
           echo "::stop-commands::$end" # Claude may repeat text from the PR
           rc=0
