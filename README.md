@@ -13,8 +13,7 @@ Two reusable GitHub Actions workflows that keep a repository's release notes:
 ```yaml
 name: Release Notes Drafter
 on:
-  pull_request:
-    types: [closed]
+  push:
     branches: [main]
 jobs:
   notes:
@@ -27,6 +26,8 @@ jobs:
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 ```
+
+A push that is not the merge of a PR, such as a version bump, ends without a note.
 
 `.github/workflows/release.yml`:
 
@@ -47,6 +48,31 @@ jobs:
 version and how many parts versions have: `0.1.0` for tags without a prefix, `v0.1.0.0` for a fork that tracks an
 upstream X.Y.Z plus its own build number.
 
+### Pull requests from forks
+
+On `push`, a merged PR gets its note whoever wrote it. A PR from a fork is credited, and an author's first one is added
+to GitHub's usual section:
+
+```
+- Fix the clock (#12)              a branch of the repository
+- Fix the clock by @octocat (#12)  a fork
+
+## New Contributors
+* @octocat made their first contribution in https://github.com/o/r/pull/12
+```
+
+This is safe because the merge comes first: the run checks out what is on the branch by then, and runs none of it.
+
+`draft.yml` also accepts the older trigger, `pull_request: {types: [closed]}`. It starts no run for a direct push, which
+saves minutes in a private repository, but the run for a fork's PR has no secrets: it ends with a warning and no note.
+Do not use `pull_request_target`, which GitHub blocks in public repositories.
+
+A run looks at the last commit of its push, so a PR has no note when
+
+- it was merged on your own computer and pushed with commits after it,
+- its merge or squash message has `[skip ci]`, with which GitHub starts no run, or
+- Dependabot merged it itself, since such a run has no secrets and fails.
+
 ### Which runner
 
 The jobs run on `ubuntu-latest`. To run them on a runner of your own, set the variable `LIGHT_RUNNER` in the calling
@@ -56,7 +82,7 @@ repository to its labels, as JSON. Delete the variable to go back.
 gh variable set LIGHT_RUNNER --body '["self-hosted","my-box"]'
 ```
 
-The runner needs `git`, `gh`, `python3`, `curl` and `unzip`. Only do this in a private repository whose contributors you
+The runner needs `git`, `gh`, `python3`, `curl` and `openssl`. Only do this in a private repository whose contributors you
 trust: a runner that keeps its files between jobs also runs their code, and these jobs hold the Claude token and a token
 that can edit releases.
 

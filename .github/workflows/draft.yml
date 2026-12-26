@@ -5,7 +5,9 @@
 # shell and no network tools, and its job's token can read and nothing more. The entry crosses to the job that edits
 # the draft as a string, never as files, and is checked there without AI. If the prompt is injected, the worst case is
 # one bad line in a draft a person reads before publishing.
-# PRs from forks get no entry: their runs have no secrets, so the notes job is skipped for them.
+# Call it on push: a merge is a push by the person who merged, so the run has the secrets, whoever wrote the PR. On
+# pull_request the run of a fork's PR has none, and public repositories block pull_request_target. Either way only
+# merged code is checked out, and nothing in it is run.
 # vars.LIGHT_RUNNER is the caller's variable: see "Which runner" in the README.
 name: Draft release notes
 
@@ -38,14 +40,16 @@ permissions: {}
 
 jobs:
   notes:
-    if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'push' || (github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: read
     outputs:
-      tracks: ${{ steps.prompt.outputs.tracks }} # with track-paths: the first tags of the chosen tracks, or "none"
+      pr: ${{ steps.prompt.outputs.pr }}
+      # "none" when there is nothing to write. Else empty, or with track-paths the first tags of the chosen tracks.
+      tracks: ${{ steps.prompt.outputs.tracks }}
       entry: ${{ steps.entry.outputs.entry }}
     steps:
       - name: Checkout the caller's repository
@@ -62,12 +66,13 @@ jobs:
           path: .release-notes
           persist-credentials: false
 
-      - name: Choose the tracks and write the instructions
+      - name: Find the PR, choose the tracks and write the instructions
         id: prompt
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number }} # empty on push
+          SHA: ${{ github.sha }}
           TRACKS: ${{ inputs.tracks }}
           TRACK_PATHS: ${{ inputs.track-paths }}
           TRACK_GUIDE: ${{ inputs.track-guide }}
@@ -79,7 +84,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.prompt.outputs.pr }}
         run: |
           rm -rf .release-notes release-entry.md && mkdir .release-notes # only an entry written now may be handed over
           {
@@ -92,22 +97,40 @@ jobs:
             echo "The diff is not available. Go by pr.md and the files in the repository." > .release-notes/pr.diff
           fi
 
+      # Claude Code itself: anthropics/claude-code-action refuses a push event. This is the version and the installer of
+      # its v1.0.298. A step of its own, so the script from the network never sees the token.
+      - name: Install Claude Code
+        if: steps.prompt.outputs.tracks != 'none'
+        shell: bash
+        run: |
+          for try in 1 2 3; do
+            curl -fsSL https://claude.ai/install.sh | bash -s -- 2.1.345 && exit 0
+            sleep 5
+          done
+          exit 1
+
+      # --tools leaves nothing else to call, and dontAsk denies what the rules do not name. Edit(...) is the rule that
+      # covers the Write tool. The other two keep the repository's own files from running anything: its .claude settings
+      # could add hooks (--setting-sources user), and its .mcp.json servers (--strict-mcp-config).
       - name: Write release note entry
         if: steps.prompt.outputs.tracks != 'none'
-        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
-        with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          # The job token: read-only, this repo only. No id-token, so no write-capable app token.
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          prompt: ${{ steps.prompt.outputs.text }}
-          # --tools leaves nothing else to call, and dontAsk denies what the rules do not name (the action may
-          # default to auto mode, where a classifier decides). Edit(...) is the rule that covers the Write tool.
-          # --setting-sources user: the repository's own .claude settings could add hooks, which are shell commands.
-          claude_args: >-
-            --model claude-sonnet-5-5 --max-turns 20 --permission-mode dontAsk --setting-sources user
-            --tools "Read,Grep,Glob,Write"
-            --allowedTools "Read(./**),Edit(./release-entry.md)"
-            --disallowedTools "Read(./.git/**)"
+        shell: bash
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          PROMPT: ${{ steps.prompt.outputs.text }}
+          DISABLE_AUTOUPDATER: "1"
+        run: |
+          unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN # one from a runner of the caller's own would win over the token
+          end="end-$(openssl rand -hex 16)"
+          echo "::stop-commands::$end" # Claude may repeat text from the PR
+          rc=0
+          printf '%s' "$PROMPT" | "$HOME/.local/bin/claude" -p \
+            --model claude-sonnet-5-5 --max-turns 20 --permission-mode dontAsk --setting-sources user --strict-mcp-config \
+            --tools "Read,Grep,Glob,Write" \
+            --allowedTools "Read(./**),Edit(./release-entry.md)" \
+            --disallowedTools "Read(./.git/**)" || rc=$?
+          echo "::$end::"
+          exit "$rc"
 
       # An output, not an artifact: an artifact could carry files that replace the next job's scripts, and anyone can
       # download one from a public repository. GitHub also drops an output that holds one of the run's secrets.
@@ -118,9 +141,20 @@ jobs:
           end="end-$(openssl rand -hex 16)"
           { echo "entry<<$end"; head -c 20000 release-entry.md; echo; echo "$end"; } >> "$GITHUB_OUTPUT"
 
+  fork:
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Say that there is no release note
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: echo "::warning::#$PR_NUMBER comes from a fork, so this run has no secrets and writes no release note. Add it by hand, and call draft.yml on push from now on."
+
   publish:
     needs: notes
-    # "none" is said by the step that read the file list, before Claude. A choice that is missing does not count as it.
+    # "none" is said by the step that looked the PR up, before Claude. An output that is missing does not count as it.
     if: needs.notes.outputs.tracks != 'none'
     runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 5
@@ -132,6 +166,7 @@ jobs:
       queue: max
     permissions:
       contents: write
+      pull-requests: read # its title, its author, and whether that is the author's first
     steps:
       - name: Checkout this workflow's scripts, at the same commit as this file
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -145,9 +180,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          PR_NUMBER: ${{ needs.notes.outputs.pr }}
           TRACKS: ${{ inputs.tracks }}
           TRACK_PATHS: ${{ inputs.track-paths }}
           PR_TRACKS: ${{ needs.notes.outputs.tracks }}

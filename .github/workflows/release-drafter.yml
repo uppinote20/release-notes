@@ -3,8 +3,7 @@
 name: Release Notes Drafter
 
 on:
-  pull_request:
-    types: [closed]
+  push:
     branches: [main]
 
 jobs:
