@@ -4,11 +4,15 @@ from __future__ import annotations
 import pathlib
 import re
 import shlex
+import sys
 import unittest
 
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import release_notes as rn  # noqa: E402
+
 # claude.yml and claude-code-review.yml are installed from a template of their own.
 FILES = {name: (ROOT / f".github/workflows/{name}.yml").read_text() for name in ("draft", "publish", "release-drafter", "release", "ci")}
 FLOWS = {name: yaml.safe_load(text) for name, text in FILES.items()}
@@ -43,6 +47,15 @@ class Shared(unittest.TestCase):
         cond = FLOWS["draft"]["jobs"]["notes"]["if"]
         self.assertIn("pull_request.merged == true && ", cond)
         self.assertIn("head.repo.full_name == github.repository", cond)
+
+    def test_only_a_stated_no_track_ends_the_run_early(self):
+        jobs = FLOWS["draft"]["jobs"]
+        steps = jobs["notes"]["steps"]
+        after = steps[[s.get("id") for s in steps].index("prompt") + 1:]
+        self.assertEqual([s.get("if") for s in after], ["steps.prompt.outputs.tracks != 'none'"] * 3)
+        # Compared with the word, so an output that got lost still reaches the script, which stops on it.
+        self.assertEqual(jobs["publish"]["if"], "needs.notes.outputs.tracks != 'none'")
+        self.assertEqual(jobs["notes"]["outputs"]["tracks"], "${{ steps.prompt.outputs.tracks }}")
 
     def test_claude_gets_the_whole_file_list(self):
         run = next(s["run"] for s in FLOWS["draft"]["jobs"]["notes"]["steps"] if "pr.md" in s.get("run", ""))
@@ -101,8 +114,8 @@ class Everywhere(unittest.TestCase):
             self.assertNotIn("${{", step.get("run", ""), name)
 
     def test_every_variable_the_script_reads_is_set(self):
-        reads = {"prompt": {"PR_NUMBER", "TRACKS", "TRACK_GUIDE"},
-                 "draft": {"GH_TOKEN", "GH_REPO", "PR_NUMBER", "PR_TITLE", "MERGE_SHA", "TRACKS", "ENTRY"},
+        reads = {"prompt": {"GH_TOKEN", "GH_REPO", "PR_NUMBER", "TRACKS", "TRACK_PATHS", "TRACK_GUIDE"},
+                 "draft": {"GH_TOKEN", "GH_REPO", "PR_NUMBER", "PR_TITLE", "MERGE_SHA", "TRACKS", "TRACK_PATHS", "PR_TRACKS", "ENTRY"},
                  "publish": {"GH_TOKEN", "GH_REPO", "TAG", "LATEST", "GENERATE_NOTES", "ASSETS"}}
         found = {}
         for _, step in self.steps():
@@ -134,6 +147,8 @@ class Callers(unittest.TestCase):
             seen.add((where, called))
             self.assertLessEqual(set(job.get("with", {})), set(call["inputs"]), where)
             self.assertEqual(set(job.get("secrets", {})), set(call.get("secrets", {})), where)
+            if "track-paths" in job.get("with", {}):
+                rn.parse_track_paths(job["with"]["track-paths"], rn.parse_tracks(job["with"]["tracks"]))
             need = {}
             for inner in FLOWS[called]["jobs"].values():
                 for scope, level in inner["permissions"].items():
