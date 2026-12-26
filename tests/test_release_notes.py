@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -31,7 +32,7 @@ class FakeGitHub(rn.GitHub):
         super().__init__("o/r")
         self.commits = {t: set() for t in tags}
         self.merged = {}  # PR number -> merge commit
-        self.by = {}  # author -> numbers of their merged PRs
+        self.by = {}  # author -> when their PRs were merged
         self.all = []
         self.log = []
         for tag in published:
@@ -57,7 +58,7 @@ class FakeGitHub(rn.GitHub):
     def merge_commit(self, pr):
         return self.merged.get(pr)
 
-    def merged_prs_by(self, login):
+    def merges_of(self, login):
         return self.by.get(login, [])
 
     def create_draft(self, tag, body):
@@ -94,7 +95,7 @@ def entry(pr=7, category="New Features", text="Add thing", track=""):
 def draft(gh, title="fix: y", pr=7, sha="abc123", tracks=ONE, text=None, outsider=""):
     text = entry(pr) if text is None else text
     gh.merged[pr] = sha
-    rn.draft(gh, pr, rn.Pull(title, sha, outsider), tracks, rn.parse_entries(text, tracks, pr))
+    rn.draft(gh, pr, rn.Pull(title, sha, "2026-01-02T00:00:00Z", outsider), tracks, rn.parse_entries(text, tracks, pr))
     return gh
 
 
@@ -346,7 +347,7 @@ class Forks(unittest.TestCase):
 
     def test_the_author_of_a_fork_is_named_before_the_reference(self):
         gh = FakeGitHub(["v1.0.0"], published=["v1.0.0"])
-        gh.by["octo-cat"] = [3, 7]
+        gh.by["octo-cat"] = ["2026-01-02T00:00:00Z", "2026-01-01T23:59:59Z"]
         body = draft(gh, outsider="octo-cat").drafts()["v1.0.1"]
         self.assertIn("- Add thing by @octo-cat (#7)\n  - detail\n", body)
         self.assertNotIn("New Contributors", body)
@@ -354,7 +355,8 @@ class Forks(unittest.TestCase):
         self.assertNotIn(" by @", draft(FakeGitHub(["v1.0.0"])).drafts()["v1.0.1"])
 
     def test_a_first_contribution_gets_githubs_own_section(self):
-        for by in ([], [7]):  # GitHub may not count the PR yet
+        # GitHub may not list the PR yet, and a second one may be merged before this job runs.
+        for by in ([], ["2026-01-02T00:00:00Z"], ["2026-01-02T00:00:00Z", "2026-01-02T00:00:09Z"]):
             gh = FakeGitHub(["v1.0.0"], ["v1.0.1"])
             gh.by["octo-cat"] = by
             body = draft(gh, outsider="octo-cat").drafts()["v1.0.1"]
@@ -362,6 +364,9 @@ class Forks(unittest.TestCase):
             self.assertEqual(rn.referenced_prs(body), [1, 7])
             draft(gh, outsider="octo-cat")  # again
             self.assertEqual(gh.drafts()["v1.0.1"], body)
+            old = gh.all.pop()  # a person deleted the entry to have it written again
+            gh._add("v1.0.1", True, old.body.replace("- Add thing by @octo-cat (#7)\n  - detail\n", ""))
+            self.assertEqual(draft(gh, outsider="octo-cat").drafts()["v1.0.1"].count(self.FIRST), 1)
 
     def test_the_section_grows_and_stays_below_the_categories(self):
         for heading in ("## New Contributors", "### New Contributors"):
@@ -377,6 +382,10 @@ class Forks(unittest.TestCase):
             body = draft(FakeGitHub(["v1.0.0"]), outsider=login).drafts()["v1.0.1"]
             self.assertIn("- Add thing (#7)\n", body)
             self.assertNotIn("New Contributors", body)
+
+    def test_a_reference_without_a_space_before_it(self):
+        text = "CATEGORY: Bug Fixes\n- Fix the clock(#7) "
+        self.assertIn("- Fix the clock by @octo-cat (#7)\n", draft(FakeGitHub(), outsider="octo-cat", text=text).drafts()["v0.1.0"])
 
     def test_every_track_names_the_author(self):
         text = entry(track="v") + entry(track="mobile-v")
@@ -711,9 +720,9 @@ if os.environ.get("FAKE_FAIL") and os.environ["FAKE_FAIL"] in " ".join(a):
 if "/tags" in path: print("v1.2.3\nv1.2.4\n" + os.environ.get("FAKE_TAG", ""))
 elif "/compare/" in path: print(os.environ.get("FAKE_COMPARE", "ahead"))
 elif "/commits/" in path: print(os.environ.get("FAKE_MERGED", ""))
-elif "/issues?" in path: print(os.environ.get("FAKE_BY", ""))
+elif "/pulls?" in path: print(os.environ.get("FAKE_BY", ""))
 elif "/pulls/" in path and "tojson" in a[-1] and "/files" not in path:
-    print(json.dumps({"title": os.environ.get("FAKE_TITLE", "fix: x"), "sha": "abc", "author": os.environ.get("FAKE_AUTHOR", "me"),
+    print(json.dumps({"title": os.environ.get("FAKE_TITLE", "fix: x"), "sha": "abc", "merged": "2026-01-02", "author": os.environ.get("FAKE_AUTHOR", "me"),
                       "home": os.environ.get("FAKE_HOME", "o/r") or None}))
 elif "/files?" in path: sys.stdout.write(os.environ.get("FAKE_FILES", ""))
 elif "/pulls/" in path:
@@ -791,14 +800,17 @@ class CommandLine(unittest.TestCase):
         self.assertIn("repos/o/r/compare/v1.2.4%2B14...abc", [a[1] for a, _ in log])
 
     def test_who_is_an_outside_contributor(self):
-        for home, by, credit, first in (("o/r", "", False, False), ("cat/r", "3\n7", True, False), ("cat/r", "7", True, True),
-                                        ("", "7", True, True)):  # no home: the fork is deleted by now
+        for home, who, by, credit, first in (("o/r", "cat", "", False, False), ("cat/r", "cat", "cat 2026-01-01\ncat 2026-01-02", True, False),
+                                             ("cat/r", "cat", "dog 2026-01-01\ncat 2026-01-02", True, True),
+                                             ("", "cat", "cat 2026-01-02", True, True),  # the fork is deleted by now
+                                             ("", "ghost", "", False, False)):  # the account is
             (self.dir / "log").unlink(missing_ok=True)
-            _, log = self.run_cli("draft", ENTRY=entry(), FAKE_HOME=home, FAKE_AUTHOR="cat", FAKE_BY=by, **self.PR)
+            _, log = self.run_cli("draft", ENTRY=entry(), FAKE_HOME=home, FAKE_AUTHOR=who, FAKE_BY=by, **self.PR)
             body = log[-1][1]["body"]
             self.assertEqual(("by @cat (#7)" in body, "https://github.com/o/r/pull/7" in body), (credit, first), (home, by))
-            self.assertEqual([a[:3] for a, _ in log if "/issues?" in " ".join(a)],
-                             [["api", "--paginate", "repos/o/r/issues?creator=cat&state=closed&per_page=100"]] if credit else [])
+            self.assertNotIn("@ghost", body)
+            self.assertEqual([a[:3] for a, _ in log if "/pulls?" in " ".join(a)],  # pull-requests: read covers this list
+                             [["api", "--paginate", "repos/o/r/pulls?state=closed&per_page=100"]] if credit else [])
 
     PUBLISH = {"TAG": "v1.2.4", "LATEST": "true", "GENERATE_NOTES": "true", "ASSETS": ""}
 
@@ -865,19 +877,32 @@ class CommandLine(unittest.TestCase):
 
     def test_a_push_is_looked_up(self):
         out = self.dir / "out"
-        for merged, said in (("5 0ld\n8 abc", "pr=8\ntext<<"), ("", "tracks=none\n"), ("5 0ld", "tracks=none\n")):
-            for file in (out, self.dir / "log"):
-                file.unlink(missing_ok=True)
-            printed, log = self.run_cli("prompt", SHA="abc", FAKE_MERGED=merged, GITHUB_OUTPUT=str(out),
-                                        **{**self.BY_EVENT, "PR_NUMBER": ""})
-            self.assertTrue(out.read_text().startswith(said), merged)
-            self.assertEqual(printed.startswith("::notice::"), said.startswith("tracks"))  # a version bump, say
-            self.assertEqual([a[:3] for a, _ in log], [["api", "--paginate", "repos/o/r/commits/abc/pulls?per_page=100"]])
-            self.assertIn("select(.merged_at)", log[0][0][-1])
+        _, log = self.run_cli("prompt", SHA="abc", FAKE_MERGED="5 0ld o/r\n9 abc up/r\n8 abc o/r", GITHUB_OUTPUT=str(out),
+                              **{**self.BY_EVENT, "PR_NUMBER": ""})  # 9 is a PR of the repository this one is a fork of
+        self.assertTrue(out.read_text().startswith("pr=8\ntext<<"))
+        self.assertEqual([a[:3] for a, _ in log], [["api", "--paginate", "repos/o/r/commits/abc/pulls?per_page=100"]])
+        self.assertIn("select(.merged_at)", log[0][0][-1])
         out.unlink()
         printed, _ = self.run_cli("prompt", rc=1, SHA="abc", FAKE_FAIL="/commits/", GITHUB_OUTPUT=str(out), **{**self.BY_EVENT, "PR_NUMBER": ""})
         self.assertIn("HTTP 500", printed)
         self.assertFalse(out.exists())  # not read as "no PR"
+
+    def test_a_push_without_a_pr_is_believed_only_after_a_while(self):
+        out, waited = self.dir / "out", []
+        env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_LOG": str(self.dir / "log"), "GH_REPO": "o/r", "SHA": "abc",
+               "GITHUB_OUTPUT": str(out), **self.BY_EVENT, "PR_NUMBER": ""}
+        for appears_after, said in ((None, "tracks=none\n"), (2, "pr=8\ntext<<")):  # a version bump; a slow answer
+            def sleep(seconds):
+                waited.append(seconds)
+                if len(waited) == appears_after:
+                    os.environ["FAKE_MERGED"] = "8 abc o/r"
+            waited.clear()
+            out.unlink(missing_ok=True)
+            with mock.patch.dict(os.environ, env), mock.patch.object(rn.time, "sleep", sleep), contextlib.redirect_stdout(io.StringIO()) as printed:
+                rn.main(["prompt"])
+            self.assertTrue(out.read_text().startswith(said), out.read_text())
+            self.assertEqual("::notice::abc is not the merge" in printed.getvalue(), appears_after is None)
+            self.assertEqual(sum(waited) >= 20, appears_after is None)
 
     BY_PATH = {"PR_NUMBER": "7", "TRACKS": "sun/v1.0.0 lab/v1.0.0", "TRACK_PATHS": APP_PATHS, "TRACK_GUIDE": ""}
 

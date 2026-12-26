@@ -50,8 +50,8 @@ upstream X.Y.Z plus its own build number.
 
 ### Pull requests from forks
 
-On `push`, every merged PR gets its note, whoever wrote it. A PR from a fork is credited, and an author's first one is
-added to GitHub's usual section:
+On `push`, a merged PR gets its note whoever wrote it. A PR from a fork is credited, and an author's first one is added
+to GitHub's usual section:
 
 ```
 - Fix the clock (#12)              a branch of the repository
@@ -67,7 +67,11 @@ This is safe because the merge comes first: the run checks out what is on the br
 saves minutes in a private repository, but the run for a fork's PR has no secrets: it ends with a warning and no note.
 Do not use `pull_request_target`, which GitHub blocks in public repositories.
 
-One push is one PR. When several are merged on your own computer and pushed together, only the last gets a note.
+A run looks at the last commit of its push, so a PR has no note when
+
+- it was merged on your own computer and pushed with commits after it,
+- its merge or squash message has `[skip ci]`, with which GitHub starts no run, or
+- Dependabot merged it itself, since such a run has no secrets and fails.
 
 ### Which runner
 
@@ -78,7 +82,7 @@ repository to its labels, as JSON. Delete the variable to go back.
 gh variable set LIGHT_RUNNER --body '["self-hosted","my-box"]'
 ```
 
-The runner needs `git`, `gh`, `python3`, `curl` and `unzip`. Only do this in a private repository whose contributors you
+The runner needs `git`, `gh`, `python3`, `curl` and `openssl`. Only do this in a private repository whose contributors you
 trust: a runner that keeps its files between jobs also runs their code, and these jobs hold the Claude token and a token
 that can edit releases.
 

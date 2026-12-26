@@ -112,14 +112,14 @@ class Shared(unittest.TestCase):
     def claude(self):
         return next(s for s in FLOWS["draft"]["jobs"]["notes"]["steps"] if "claude\" -p" in s.get("run", ""))
 
-    def run_claude(self, script):
+    def run_claude(self, script, **more):
         """The step's own shell code, with a fake Claude in the place where the installer puts the real one."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             (tmp / ".local/bin").mkdir(parents=True)
             (tmp / ".local/bin/claude").write_text("#!/bin/bash\n" + script)
             (tmp / ".local/bin/claude").chmod(0o755)
-            env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "PROMPT": "line 1\n$(touch pwned) `x`"}
+            env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "PROMPT": "line 1\n$(touch pwned) `x`", **more}
             done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", self.claude()["run"]],
                                   cwd=tmp, env=env, capture_output=True, text=True)
             self.assertFalse((tmp / "pwned").exists())
@@ -142,6 +142,24 @@ class Shared(unittest.TestCase):
             self.assertEqual((said, done.returncode), ("::add-mask::v", rc))
             self.assertRegex(stop, "^::stop-commands::end-[0-9a-f]{32}$")
             self.assertEqual(go, f"::{stop.rpartition('::')[2]}::")
+
+    def test_a_key_of_the_runner_does_not_win_over_the_token(self):
+        done = self.run_claude("cat > /dev/null; echo \"[$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN]\"", ANTHROPIC_API_KEY="a", ANTHROPIC_AUTH_TOKEN="b")
+        self.assertIn("\n[]\n", done.stdout)
+
+    def test_the_install_is_tried_again(self):
+        run = next(s["run"] for s in FLOWS["draft"]["jobs"]["notes"]["steps"] if "install.sh" in s.get("run", ""))
+        for good_from, rc, tries in ((1, 0, 1), (3, 0, 3), (9, 1, 3)):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp = pathlib.Path(tmp)
+                (tmp / "curl").write_text(f"#!/bin/sh\necho x >> {tmp}/log\necho 'echo \"$1\" >> {tmp}/version; "
+                                          f"[ $(wc -l < {tmp}/log) -ge {good_from} ]'\n")
+                (tmp / "sleep").write_text("#!/bin/sh\n")
+                for tool in ("curl", "sleep"):
+                    (tmp / tool).chmod(0o755)
+                done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run],
+                                      env={"PATH": f"{tmp}:{os.environ['PATH']}"}, capture_output=True, text=True)
+                self.assertEqual((done.returncode, (tmp / "version").read_text().split()), (rc, ["2.1.345"] * tries), done.stderr)
 
     def test_claude_gets_its_own_token_and_no_other(self):
         self.assertEqual(set(self.claude()["env"]), {"CLAUDE_CODE_OAUTH_TOKEN", "PROMPT", "DISABLE_AUTOUPDATER"})
