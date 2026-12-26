@@ -69,9 +69,11 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           rm -rf .release-notes release-entry.md && mkdir .release-notes # only an entry written now may be handed over
-          gh pr view "$PR_NUMBER" --json title,body,files -q '
-            "# \(.title)\n\n\(.body)\n\n## Changed files\n" + ([.files[] | "\(.path) (+\(.additions) -\(.deletions))"] | join("\n"))
-          ' > .release-notes/pr.md
+          {
+            gh pr view "$PR_NUMBER" --json title,body -q '"# \(.title)\n\n\(.body)\n\n## Changed files"'
+            # Not from gh pr view, which stops at 100 files.
+            gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files?per_page=100" -q '.[] | "\(.filename) (+\(.additions) -\(.deletions))"'
+          } > .release-notes/pr.md
           if ! gh pr diff "$PR_NUMBER" > .release-notes/pr.diff; then # GitHub refuses very large diffs
             echo "::warning::no diff for #$PR_NUMBER; the entry is written from its description and file list"
             echo "The diff is not available. Go by pr.md and the files in the repository." > .release-notes/pr.diff

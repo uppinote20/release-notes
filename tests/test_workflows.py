@@ -44,6 +44,11 @@ class Shared(unittest.TestCase):
         self.assertIn("pull_request.merged == true && ", cond)
         self.assertIn("head.repo.full_name == github.repository", cond)
 
+    def test_claude_gets_the_whole_file_list(self):
+        run = next(s["run"] for s in FLOWS["draft"]["jobs"]["notes"]["steps"] if "pr.md" in s.get("run", ""))
+        self.assertNotRegex(run, r"--json \S*files")  # gh stops at 100 files there
+        self.assertIn('gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files?per_page=100"', run)
+
     def test_the_claude_token_reaches_the_claude_step_only(self):
         self.assertEqual(FILES["draft"].count("secrets.CLAUDE_CODE_OAUTH_TOKEN"), 1)
         self.assertNotIn("CLAUDE", FILES["publish"])
