@@ -31,7 +31,8 @@ class Shared(unittest.TestCase):
     def test_permissions_are_the_least_each_job_needs(self):
         self.assertEqual({name: FLOWS[name]["permissions"] for name in SHARED}, {"draft": {}, "publish": {}})
         self.assertEqual({k: j["permissions"] for k, j in FLOWS["draft"]["jobs"].items()},
-                         {"notes": {"contents": "read", "pull-requests": "read"}, "publish": {"contents": "write"}})
+                         {"notes": {"contents": "read", "pull-requests": "read"}, "fork": {},
+                          "publish": {"contents": "write", "pull-requests": "read"}})
         self.assertEqual({k: j["permissions"] for k, j in FLOWS["publish"]["jobs"].items()},
                          {"publish": {"contents": "write", "pull-requests": "read"}})
 
@@ -46,26 +47,40 @@ class Shared(unittest.TestCase):
             for job, spec in FLOWS[name]["jobs"].items():
                 self.assertEqual(spec.get("concurrency"), QUEUE if job == "publish" else None, (name, job))
 
-    def test_claude_runs_only_for_merged_prs_of_the_repository_itself(self):
-        cond = FLOWS["draft"]["jobs"]["notes"]["if"]
-        self.assertIn("pull_request.merged == true && ", cond)
-        self.assertIn("head.repo.full_name == github.repository", cond)
+    def test_which_events_write_notes(self):
+        merged, same = "github.event.pull_request.merged == true", "github.event.pull_request.head.repo.full_name {} github.repository"
+        jobs = FLOWS["draft"]["jobs"]
+        self.assertEqual(jobs["notes"]["if"], f"github.event_name == 'push' || ({merged} && {same.format('==')})")
+        # On pull_request, the run of a fork's PR has no secrets. It says so: a skipped job is not seen by anyone.
+        self.assertEqual(jobs["fork"]["if"], f"{merged} && {same.format('!=')}")
+        self.assertRegex(jobs["fork"]["steps"][0]["run"], r'^echo "::warning::#\$PR_NUMBER ')
+        self.assertEqual(len(jobs["fork"]["steps"]), 1)
+
+    def test_nothing_of_a_pr_is_checked_out_before_it_is_merged(self):
+        for spec in FLOWS["draft"]["jobs"].values():
+            for step in spec["steps"]:
+                if "checkout@" in step.get("uses", ""):
+                    self.assertIn(step["with"].get("ref"), (None, "${{ job.workflow_sha }}"))
 
     def test_only_a_stated_no_track_ends_the_run_early(self):
         jobs = FLOWS["draft"]["jobs"]
         steps = jobs["notes"]["steps"]
         after = steps[[s.get("id") for s in steps].index("prompt") + 1:]
-        self.assertEqual([s.get("if") for s in after], ["steps.prompt.outputs.tracks != 'none'"] * 3)
+        self.assertEqual([s.get("if") for s in after], ["steps.prompt.outputs.tracks != 'none'"] * 4)
         # Compared with the word, so an output that got lost still reaches the script, which stops on it.
         self.assertEqual(jobs["publish"]["if"], "needs.notes.outputs.tracks != 'none'")
-        self.assertEqual(jobs["notes"]["outputs"]["tracks"], "${{ steps.prompt.outputs.tracks }}")
+        self.assertEqual({k: jobs["notes"]["outputs"][k] for k in ("pr", "tracks")},
+                         {k: f"${{{{ steps.prompt.outputs.{k} }}}}" for k in ("pr", "tracks")})
 
     def test_what_the_steps_tell_the_script(self):
         def env(job, command):
             return next(s["env"] for s in FLOWS["draft"]["jobs"][job]["steps"] if command in s.get("run", ""))
         given = {"TRACKS": "${{ inputs.tracks }}", "TRACK_PATHS": "${{ inputs.track-paths }}"}
-        self.assertLessEqual({**given, "TRACK_GUIDE": "${{ inputs.track-guide }}"}.items(), env("notes", "release_notes.py prompt").items())
-        self.assertLessEqual({**given, "PR_TRACKS": "${{ needs.notes.outputs.tracks }}", "ENTRY": "${{ needs.notes.outputs.entry }}"}.items(),
+        self.assertLessEqual({**given, "TRACK_GUIDE": "${{ inputs.track-guide }}", "SHA": "${{ github.sha }}",
+                              "PR_NUMBER": "${{ github.event.pull_request.number }}"}.items(), env("notes", "release_notes.py prompt").items())
+        # The PR that was found, not the event's: a push has none.
+        self.assertEqual(env("notes", "gh pr diff")["PR_NUMBER"], "${{ steps.prompt.outputs.pr }}")
+        self.assertLessEqual({**given, "PR_NUMBER": "${{ needs.notes.outputs.pr }}", "PR_TRACKS": "${{ needs.notes.outputs.tracks }}", "ENTRY": "${{ needs.notes.outputs.entry }}"}.items(),
                              env("publish", "release_notes.py draft").items())
 
     def test_claude_gets_the_whole_file_list(self):
@@ -94,14 +109,45 @@ class Shared(unittest.TestCase):
         self.assertNotIn("CLAUDE", FILES["publish"])
         self.assertTrue(on(FLOWS["draft"])["workflow_call"]["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["required"])
 
+    def claude(self):
+        return next(s for s in FLOWS["draft"]["jobs"]["notes"]["steps"] if "claude\" -p" in s.get("run", ""))
+
+    def run_claude(self, script):
+        """The step's own shell code, with a fake Claude in the place where the installer puts the real one."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / ".local/bin").mkdir(parents=True)
+            (tmp / ".local/bin/claude").write_text("#!/bin/bash\n" + script)
+            (tmp / ".local/bin/claude").chmod(0o755)
+            env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "PROMPT": "line 1\n$(touch pwned) `x`"}
+            done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", self.claude()["run"]],
+                                  cwd=tmp, env=env, capture_output=True, text=True)
+            self.assertFalse((tmp / "pwned").exists())
+            return done
+
     def test_claude_can_only_read_and_write_the_entry(self):
-        step = next(s for s in FLOWS["draft"]["jobs"]["notes"]["steps"] if "claude-code-action" in s.get("uses", ""))
-        args = shlex.split(step["with"]["claude_args"])
+        done = self.run_claude("printf '%s\\n' \"$@\" >&2; cat > got; [ \"$(cat got)\" = \"$PROMPT\" ]")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        first, *args = done.stderr.splitlines()
+        self.assertEqual((first, args.pop(args.index("--strict-mcp-config"))), ("-p", "--strict-mcp-config"))
         got = dict(zip(args[::2], args[1::2]))
         self.assertEqual({k: got[k] for k in ("--permission-mode", "--setting-sources", "--tools", "--allowedTools", "--disallowedTools")}, {
             "--permission-mode": "dontAsk", "--setting-sources": "user", "--tools": "Read,Grep,Glob,Write",
             "--allowedTools": "Read(./**),Edit(./release-entry.md)", "--disallowedTools": "Read(./.git/**)"})
-        self.assertEqual(step["with"]["github_token"], "${{ secrets.GITHUB_TOKEN }}")  # not the app's write token
+
+    def test_what_claude_prints_is_no_command_and_its_failure_counts(self):
+        for rc in (0, 3):
+            done = self.run_claude(f"cat > /dev/null; echo '::add-mask::v'; exit {rc}")
+            stop, said, go = done.stdout.splitlines()
+            self.assertEqual((said, done.returncode), ("::add-mask::v", rc))
+            self.assertRegex(stop, "^::stop-commands::end-[0-9a-f]{32}$")
+            self.assertEqual(go, f"::{stop.rpartition('::')[2]}::")
+
+    def test_claude_gets_its_own_token_and_no_other(self):
+        self.assertEqual(set(self.claude()["env"]), {"CLAUDE_CODE_OAUTH_TOKEN", "PROMPT", "DISABLE_AUTOUPDATER"})
+        install = next(s for s in FLOWS["draft"]["jobs"]["notes"]["steps"] if "install.sh" in s.get("run", ""))
+        self.assertNotIn("env", install)  # a script from the network runs there
+        self.assertEqual({install["shell"], self.claude()["shell"]}, {"bash"})  # with pipefail
 
     def test_no_file_from_another_job_can_replace_the_scripts(self):
         self.assertNotIn("artifact@", FILES["draft"])
@@ -117,6 +163,8 @@ class Shared(unittest.TestCase):
     def test_scripts_come_from_the_workflows_own_commit(self):
         for name in SHARED:
             for job, spec in FLOWS[name]["jobs"].items():
+                if "release_notes.py" not in str(spec):
+                    continue
                 own = [s["with"] for s in spec["steps"] if s.get("with", {}).get("path") == ".release-notes"]
                 self.assertEqual([(w["repository"], w["ref"]) for w in own],
                                  [("${{ job.workflow_repository }}", "${{ job.workflow_sha }}")], (name, job))
@@ -146,8 +194,8 @@ class Everywhere(unittest.TestCase):
             self.assertNotIn("${{", step.get("run", ""), name)
 
     def test_every_variable_the_script_reads_is_set(self):
-        reads = {"prompt": {"GH_TOKEN", "GH_REPO", "PR_NUMBER", "TRACKS", "TRACK_PATHS", "TRACK_GUIDE"},
-                 "draft": {"GH_TOKEN", "GH_REPO", "PR_NUMBER", "PR_TITLE", "MERGE_SHA", "TRACKS", "TRACK_PATHS", "PR_TRACKS", "ENTRY"},
+        reads = {"prompt": {"GH_TOKEN", "GH_REPO", "PR_NUMBER", "SHA", "TRACKS", "TRACK_PATHS", "TRACK_GUIDE"},
+                 "draft": {"GH_TOKEN", "GH_REPO", "PR_NUMBER", "TRACKS", "TRACK_PATHS", "PR_TRACKS", "ENTRY"},
                  "publish": {"GH_TOKEN", "GH_REPO", "TAG", "LATEST", "GENERATE_NOTES", "ASSETS"}}
         found = {}
         for _, step in self.steps():

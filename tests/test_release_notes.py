@@ -28,8 +28,10 @@ class FakeGitHub(rn.GitHub):
     """Tags with the commits they contain, and releases. Same methods as rn.GitHub, without gh."""
 
     def __init__(self, tags=(), drafts=(), published=()):
+        super().__init__("o/r")
         self.commits = {t: set() for t in tags}
         self.merged = {}  # PR number -> merge commit
+        self.by = {}  # author -> numbers of their merged PRs
         self.all = []
         self.log = []
         for tag in published:
@@ -54,6 +56,9 @@ class FakeGitHub(rn.GitHub):
 
     def merge_commit(self, pr):
         return self.merged.get(pr)
+
+    def merged_prs_by(self, login):
+        return self.by.get(login, [])
 
     def create_draft(self, tag, body):
         self.log.append(("create", tag))
@@ -86,10 +91,10 @@ def entry(pr=7, category="New Features", text="Add thing", track=""):
     return f"{head}CATEGORY: {category}\n- {text} (#{pr})\n  - detail\n"
 
 
-def draft(gh, title="fix: y", pr=7, sha="abc123", tracks=ONE, text=None):
+def draft(gh, title="fix: y", pr=7, sha="abc123", tracks=ONE, text=None, outsider=""):
     text = entry(pr) if text is None else text
     gh.merged[pr] = sha
-    rn.draft(gh, pr, title, sha, tracks, rn.parse_entries(text, tracks, pr))
+    rn.draft(gh, pr, rn.Pull(title, sha, outsider), tracks, rn.parse_entries(text, tracks, pr))
     return gh
 
 
@@ -334,6 +339,50 @@ class Draft(unittest.TestCase):
         gh = draft(FakeGitHub(["v1.2.3"], ["v1.10.0", "v1.9.0"]))
         self.assertIn("(#7)", gh.drafts()["v1.10.0"])
         self.assertEqual(gh.drafts()["v1.9.0"], OLD)
+
+
+class Forks(unittest.TestCase):
+    FIRST = "* @octo-cat made their first contribution in https://github.com/o/r/pull/7"
+
+    def test_the_author_of_a_fork_is_named_before_the_reference(self):
+        gh = FakeGitHub(["v1.0.0"], published=["v1.0.0"])
+        gh.by["octo-cat"] = [3, 7]
+        body = draft(gh, outsider="octo-cat").drafts()["v1.0.1"]
+        self.assertIn("- Add thing by @octo-cat (#7)\n  - detail\n", body)
+        self.assertNotIn("New Contributors", body)
+        self.assertEqual(rn.noted_prs(body), [7])  # a re-run and publish() find it by the reference
+        self.assertNotIn(" by @", draft(FakeGitHub(["v1.0.0"])).drafts()["v1.0.1"])
+
+    def test_a_first_contribution_gets_githubs_own_section(self):
+        for by in ([], [7]):  # GitHub may not count the PR yet
+            gh = FakeGitHub(["v1.0.0"], ["v1.0.1"])
+            gh.by["octo-cat"] = by
+            body = draft(gh, outsider="octo-cat").drafts()["v1.0.1"]
+            self.assertTrue(body.endswith(f"\n\n## New Contributors\n{self.FIRST}\n"), body)
+            self.assertEqual(rn.referenced_prs(body), [1, 7])
+            draft(gh, outsider="octo-cat")  # again
+            self.assertEqual(gh.drafts()["v1.0.1"], body)
+
+    def test_the_section_grows_and_stays_below_the_categories(self):
+        for heading in ("## New Contributors", "### New Contributors"):
+            old = f"{OLD}\n{heading}\n* @a made their first contribution in URL\n\n**Full Changelog**: x\n"
+            body = draft(FakeGitHub(["v1.0.0"], [("v1.0.1", old)]), outsider="octo-cat",
+                         text=entry(category="Maintenance")).drafts()["v1.0.1"]
+            self.assertEqual(body, "## What's Changed\n\n### Bug Fixes\n- old fix (#1)\n\n### Maintenance\n"
+                                   f"- Add thing by @octo-cat (#7)\n  - detail\n\n{heading}\n* @a made their first contribution in URL\n"
+                                   f"{self.FIRST}\n\n**Full Changelog**: x\n")
+
+    def test_only_a_plain_login_is_written(self):
+        for login in ("", "x[bot]", "a b", "a)(#9"):
+            body = draft(FakeGitHub(["v1.0.0"]), outsider=login).drafts()["v1.0.1"]
+            self.assertIn("- Add thing (#7)\n", body)
+            self.assertNotIn("New Contributors", body)
+
+    def test_every_track_names_the_author(self):
+        text = entry(track="v") + entry(track="mobile-v")
+        for body in draft(FakeGitHub(), tracks=TWO, text=text, outsider="octo-cat").drafts().values():
+            self.assertIn("by @octo-cat (#7)", body)
+            self.assertIn(self.FIRST, body)
 
 
 class Publish(unittest.TestCase):
@@ -661,6 +710,11 @@ if os.environ.get("FAKE_FAIL") and os.environ["FAKE_FAIL"] in " ".join(a):
     print("gh: Server Error (HTTP 500)", file=sys.stderr); sys.exit(1)
 if "/tags" in path: print("v1.2.3\nv1.2.4\n" + os.environ.get("FAKE_TAG", ""))
 elif "/compare/" in path: print(os.environ.get("FAKE_COMPARE", "ahead"))
+elif "/commits/" in path: print(os.environ.get("FAKE_MERGED", ""))
+elif "/issues?" in path: print(os.environ.get("FAKE_BY", ""))
+elif "/pulls/" in path and "tojson" in a[-1] and "/files" not in path:
+    print(json.dumps({"title": os.environ.get("FAKE_TITLE", "fix: x"), "sha": "abc", "author": os.environ.get("FAKE_AUTHOR", "me"),
+                      "home": os.environ.get("FAKE_HOME", "o/r") or None}))
 elif "/files?" in path: sys.stdout.write(os.environ.get("FAKE_FILES", ""))
 elif "/pulls/" in path:
     if path.endswith("/404"): print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
@@ -693,14 +747,14 @@ class CommandLine(unittest.TestCase):
         log = self.dir / "log"
         return p.stdout + p.stderr, [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    PR = {"PR_NUMBER": "7", "PR_TITLE": "fix: $(touch pwned)", "MERGE_SHA": "abc", "TRACKS": "v0.1.0", "TRACK_PATHS": "", "PR_TRACKS": ""}
+    PR = {"PR_NUMBER": "7", "TRACKS": "v0.1.0", "TRACK_PATHS": "", "PR_TRACKS": ""}
 
     def test_draft(self):
-        _, log = self.run_cli("draft", ENTRY=entry(), **self.PR)
+        _, log = self.run_cli("draft", ENTRY=entry(), FAKE_TITLE="feat: $(touch pwned)", **self.PR)
         self.assertFalse((self.dir / "pwned").exists())
         args, payload = log[-1]
         self.assertEqual(args, ["api", "-X", "POST", "repos/o/r/releases", "--input", "-"])
-        self.assertEqual((payload["tag_name"], payload["name"], payload["draft"]), ("v1.2.5", "v1.2.5", True))
+        self.assertEqual((payload["tag_name"], payload["name"], payload["draft"]), ("v1.3.0", "v1.3.0", True))
         self.assertIn("- Add thing (#7)", payload["body"])
         for a, _ in log[:-1]:  # every list is read to the end: gh stops at 30 releases by default
             if "compare" not in a[-1] and any("tags" in x or "releases" in x for x in a):
@@ -735,6 +789,16 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(sum("-X" in a for a, _ in log), writes, status)
         _, log = self.run_cli("draft", ENTRY=entry(), FAKE_TAG="v1.2.4+14", **self.PR)
         self.assertIn("repos/o/r/compare/v1.2.4%2B14...abc", [a[1] for a, _ in log])
+
+    def test_who_is_an_outside_contributor(self):
+        for home, by, credit, first in (("o/r", "", False, False), ("cat/r", "3\n7", True, False), ("cat/r", "7", True, True),
+                                        ("", "7", True, True)):  # no home: the fork is deleted by now
+            (self.dir / "log").unlink(missing_ok=True)
+            _, log = self.run_cli("draft", ENTRY=entry(), FAKE_HOME=home, FAKE_AUTHOR="cat", FAKE_BY=by, **self.PR)
+            body = log[-1][1]["body"]
+            self.assertEqual(("by @cat (#7)" in body, "https://github.com/o/r/pull/7" in body), (credit, first), (home, by))
+            self.assertEqual([a[:3] for a, _ in log if "/issues?" in " ".join(a)],
+                             [["api", "--paginate", "repos/o/r/issues?creator=cat&state=closed&per_page=100"]] if credit else [])
 
     PUBLISH = {"TAG": "v1.2.4", "LATEST": "true", "GENERATE_NOTES": "true", "ASSETS": ""}
 
@@ -791,10 +855,29 @@ class CommandLine(unittest.TestCase):
 
     def test_prompt_goes_to_the_step_output(self):
         out = self.dir / "out"
-        self.run_cli("prompt", PR_NUMBER="7", TRACKS="v0.1.0", TRACK_PATHS="", TRACK_GUIDE="", GITHUB_OUTPUT=str(out))
-        first, *body, last = out.read_text().splitlines()
-        self.assertEqual(first, f"text<<{last}")
+        _, log = self.run_cli("prompt", SHA="abc", **self.BY_EVENT, GITHUB_OUTPUT=str(out))
+        self.assertEqual(log, [])  # the event names the PR
+        number, first, *body, last = out.read_text().splitlines()
+        self.assertEqual((number, first), ("pr=7", f"text<<{last}"))
         self.assertIn("(#7)", "\n".join(body))
+
+    BY_EVENT = {"PR_NUMBER": "7", "TRACKS": "v0.1.0", "TRACK_PATHS": "", "TRACK_GUIDE": ""}
+
+    def test_a_push_is_looked_up(self):
+        out = self.dir / "out"
+        for merged, said in (("5 0ld\n8 abc", "pr=8\ntext<<"), ("", "tracks=none\n"), ("5 0ld", "tracks=none\n")):
+            for file in (out, self.dir / "log"):
+                file.unlink(missing_ok=True)
+            printed, log = self.run_cli("prompt", SHA="abc", FAKE_MERGED=merged, GITHUB_OUTPUT=str(out),
+                                        **{**self.BY_EVENT, "PR_NUMBER": ""})
+            self.assertTrue(out.read_text().startswith(said), merged)
+            self.assertEqual(printed.startswith("::notice::"), said.startswith("tracks"))  # a version bump, say
+            self.assertEqual([a[:3] for a, _ in log], [["api", "--paginate", "repos/o/r/commits/abc/pulls?per_page=100"]])
+            self.assertIn("select(.merged_at)", log[0][0][-1])
+        out.unlink()
+        printed, _ = self.run_cli("prompt", rc=1, SHA="abc", FAKE_FAIL="/commits/", GITHUB_OUTPUT=str(out), **{**self.BY_EVENT, "PR_NUMBER": ""})
+        self.assertIn("HTTP 500", printed)
+        self.assertFalse(out.exists())  # not read as "no PR"
 
     BY_PATH = {"PR_NUMBER": "7", "TRACKS": "sun/v1.0.0 lab/v1.0.0", "TRACK_PATHS": APP_PATHS, "TRACK_GUIDE": ""}
 
@@ -805,8 +888,10 @@ class CommandLine(unittest.TestCase):
         for folder in ("sun", "lab", "store/lab", "core", "docs", ".gitignore"):  # the checkout: all that APP_PATHS lists
             (self.dir / folder).mkdir(parents=True, exist_ok=True)
         rows = "\n".join(json.dumps([f] if isinstance(f, str) else f, ensure_ascii=False) for f in files)
-        printed, log = self.run_cli("prompt", rc=rc, FAKE_FILES=rows, GITHUB_OUTPUT=str(out), **{**self.BY_PATH, **env})
-        return printed, out.read_text(), log
+        printed, log = self.run_cli("prompt", rc=rc, SHA="abc", FAKE_FILES=rows, GITHUB_OUTPUT=str(out), **{**self.BY_PATH, **env})
+        text = out.read_text()
+        self.assertEqual(text.startswith("pr=7\n"), rc == 0)
+        return printed, text.removeprefix("pr=7\n"), log
 
     def test_the_paths_choose_the_tracks(self):
         printed, out, log = self.choose("lab/a", "core/b")

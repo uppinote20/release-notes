@@ -13,8 +13,7 @@ Two reusable GitHub Actions workflows that keep a repository's release notes:
 ```yaml
 name: Release Notes Drafter
 on:
-  pull_request:
-    types: [closed]
+  push:
     branches: [main]
 jobs:
   notes:
@@ -27,6 +26,8 @@ jobs:
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 ```
+
+A push that is not the merge of a PR, such as a version bump, ends without a note.
 
 `.github/workflows/release.yml`:
 
@@ -46,6 +47,27 @@ jobs:
 `tracks` is the first tag the repository should get. Its letters are the tag prefix, and its number is the first
 version and how many parts versions have: `0.1.0` for tags without a prefix, `v0.1.0.0` for a fork that tracks an
 upstream X.Y.Z plus its own build number.
+
+### Pull requests from forks
+
+On `push`, every merged PR gets its note, whoever wrote it. A PR from a fork is credited, and an author's first one is
+added to GitHub's usual section:
+
+```
+- Fix the clock (#12)              a branch of the repository
+- Fix the clock by @octocat (#12)  a fork
+
+## New Contributors
+* @octocat made their first contribution in https://github.com/o/r/pull/12
+```
+
+This is safe because the merge comes first: the run checks out what is on the branch by then, and runs none of it.
+
+`draft.yml` also accepts the older trigger, `pull_request: {types: [closed]}`. It starts no run for a direct push, which
+saves minutes in a private repository, but the run for a fork's PR has no secrets: it ends with a warning and no note.
+Do not use `pull_request_target`, which GitHub blocks in public repositories.
+
+One push is one PR. When several are merged on your own computer and pushed together, only the last gets a note.
 
 ### Which runner
 

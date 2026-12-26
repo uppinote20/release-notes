@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Release notes: put a merged PR's entry into a draft release, and publish the draft a pushed tag belongs to.
 
-  release_notes.py prompt    print the instructions for the Claude job (to $GITHUB_OUTPUT as `text`)
+  release_notes.py prompt    find the merged PR and write the instructions for Claude (to $GITHUB_OUTPUT)
   release_notes.py draft     check the entry Claude wrote and add it to the draft of the next release
   release_notes.py publish   publish the draft of the pushed tag
 
@@ -20,6 +20,7 @@ import uuid
 from dataclasses import dataclass, replace
 
 CATEGORIES = ["New Features", "Bug Fixes", "Refactoring", "Performance", "Testing", "Documentation", "Maintenance"]
+NEWCOMERS = ["## New Contributors", "### New Contributors"]  # the first is the heading of GitHub's generated notes
 ENTRY_FILE = "release-entry.md"
 PR_FILE, DIFF_FILE = ".release-notes/pr.md", ".release-notes/pr.diff"  # written by draft.yml before Claude starts
 NO_TRACK = "none"  # in track-paths, and as the choice draft.yml compares with. No first tag looks like it.
@@ -139,6 +140,7 @@ def owner(version: Version, tag_versions) -> Version | None:
 class Entry:
     category: str
     lines: list[str]
+    newcomer: str = ""  # the line that welcomes the author, on a first contribution
 
 
 def parse_entries(text: str, tracks: list[Track], pr: int) -> dict[Track, Entry]:
@@ -179,6 +181,12 @@ def parse_entry(lines: list[str], pr: int) -> Entry:
     if not lines[0].rstrip().endswith(f"(#{pr})"):
         lines[0] = f"{lines[0].rstrip()} (#{pr})"
     return Entry(m[1], lines)
+
+
+def credit(entry: Entry, pr: int, login: str) -> None:
+    """Name the author in the entry's summary line, before the reference that has to stay at its end."""
+    reference = f"(#{pr})"
+    entry.lines[0] = f"{entry.lines[0].rstrip().removesuffix(reference)}by @{login} {reference}"
 
 
 def noted_prs(body: str) -> list[int]:
@@ -229,9 +237,16 @@ def after_last_item(lines: list[str], blocks: list[int], start: int, end: int) -
 
 
 def insert_entry(body: str, entry: Entry) -> str:
-    """Add the entry at the end of its category's list. What a person wrote stays, in its order."""
-    if not body.strip():
-        body = "## What's Changed"
+    """Add the entry to its category, and the line for a new contributor below all categories."""
+    later = [f"### {c}" for c in CATEGORIES[CATEGORIES.index(entry.category) + 1:]]
+    body = insert_under([f"### {entry.category}"], entry.lines, body.strip() and body or "## What's Changed", later + NEWCOMERS)
+    return insert_under(NEWCOMERS, [entry.newcomer], body, []) if entry.newcomer else body
+
+
+def insert_under(headings: list[str], new: list[str], body: str, later: list[str]) -> str:
+    """Add lines at the end of the list under one of the headings. What a person wrote stays, in its order.
+
+    Without such a heading, the first of them is added before the headings that come later."""
     lines = body.replace("\r\n", "\n").rstrip().split("\n")
     blocks = code_blocks(lines)
     heads = [i for i, line in enumerate(lines) if not blocks[i] and re.match(r"#{1,3} ", line)]
@@ -246,16 +261,15 @@ def insert_entry(body: str, entry: Entry) -> str:
         return "\n".join(before + [""] * (gap and bool(before)) + new + [""] * gap_after + after) + "\n"
 
     for n, start in enumerate(heads):
-        if lines[start].strip() == f"### {entry.category}":
+        if lines[start].strip() in headings:
             end = heads[n + 1] if n + 1 < len(heads) else closing
             at = after_last_item(lines, blocks, start + 1, end)
             if at:
-                return put(at, entry.lines, gap=False)
+                return put(at, new, gap=False)
             text = [i for i in range(start + 1, end) if lines[i].strip()]
-            return put(text[-1] + 1, entry.lines, gap=True) if text else put(start + 1, entry.lines, gap=False)
-    later = [f"### {c}" for c in CATEGORIES[CATEGORIES.index(entry.category) + 1:]]
+            return put(text[-1] + 1, new, gap=True) if text else put(start + 1, new, gap=False)
     at = next((i for i in heads if lines[i].strip() in later), closing)
-    return put(at, [f"### {entry.category}", *entry.lines], gap=True)
+    return put(at, [headings[0], *new], gap=True)
 
 
 # --- GitHub ---
@@ -267,6 +281,13 @@ class Release:
     tag: str
     draft: bool
     body: str
+
+
+@dataclass(frozen=True)
+class Pull:
+    title: str
+    sha: str  # the commit that its merge left on the branch
+    outsider: str = ""  # its author, when it came from a fork
 
 
 class GitHub:
@@ -284,7 +305,8 @@ class GitHub:
     def _list(self, path: str, jq: str) -> list[str]:
         # --paginate: a page is at most 100 items, and a draft or a tag past the first page must not look missing.
         # Not splitlines(): it also splits at characters such as U+2028, which a release body or a file name can have.
-        rows = self._gh("api", "--paginate", f"repos/{self.repo}/{path}?per_page=100", "-q", jq).split("\n")
+        path += "&per_page=100" if "?" in path else "?per_page=100"
+        rows = self._gh("api", "--paginate", f"repos/{self.repo}/{path}", "-q", jq).split("\n")
         return [row for row in rows if row]
 
     def tags(self) -> list[str]:
@@ -293,6 +315,21 @@ class GitHub:
     def releases(self) -> list[Release]:
         rows = self._list("releases", ".[] | {id, tag: .tag_name, draft, body} | tojson")
         return [Release(**{**row, "body": row["body"] or ""}) for row in map(json.loads, rows)]
+
+    def pull(self, pr: int) -> Pull:
+        jq = "{title, sha: .merge_commit_sha, author: .user.login, home: .head.repo.full_name} | tojson"
+        row = json.loads(self._gh("api", f"repos/{self.repo}/pulls/{pr}", "-q", jq))
+        # No home: the fork is deleted by now. No author: the account is.
+        return Pull(row["title"], row["sha"], "" if row["home"] == self.repo else row["author"] or "")
+
+    def pull_merged_as(self, sha: str) -> int | None:
+        """The PR whose merge made this commit. GitHub also lists PRs that merely contain it."""
+        rows = self._list(f"commits/{sha}/pulls", '.[] | select(.merged_at) | "\\(.number) \\(.merge_commit_sha)"')
+        return next((int(number) for number, made in map(str.split, rows) if made == sha), None)
+
+    def merged_prs_by(self, login: str) -> list[int]:
+        jq = ".[] | select(.pull_request.merged_at) | .number"
+        return list(map(int, self._list(f"issues?creator={login}&state=closed", jq)))
 
     def changed_files(self, pr: int) -> list[list[str]]:
         """The path of each file in the PR, and its old path when it was moved."""
@@ -382,22 +419,28 @@ def choose_tracks(gh, pr: int, paths: dict[str, Track | None], tracks: list[Trac
     return chosen
 
 
-def draft(gh, pr: int, title: str, sha: str, tracks: list[Track], entries: dict[Track, Entry]) -> None:
+def draft(gh, pr: int, pull: Pull, tracks: list[Track], entries: dict[Track, Entry]) -> None:
+    if re.fullmatch(r"[A-Za-z0-9-]+", pull.outsider):
+        first = set(gh.merged_prs_by(pull.outsider)) <= {pr}
+        for entry in entries.values():
+            credit(entry, pr, pull.outsider)
+            if first:
+                entry.newcomer = f"* @{pull.outsider} made their first contribution in https://github.com/{gh.repo}/pull/{pr}"
     tags, releases = gh.tags(), gh.releases()
     for track in tracks:
         if track in entries:
-            add_to_draft(gh, pr, title, sha, track, entries[track], track.sort(tags), releases)
+            add_to_draft(gh, pr, pull, track, entries[track], track.sort(tags), releases)
 
 
-def add_to_draft(gh, pr, title, sha, track, entry, tags: list[str], releases: list[Release]) -> None:
+def add_to_draft(gh, pr, pull, track, entry, tags: list[str], releases: list[Release]) -> None:
     newest = tags[-1] if tags else None
     # A tag pushed right after the merge can be released before this job runs. Then the PR is already in it, and
     # the next draft would list it a second time.
-    if newest and in_tag(gh, newest, sha):
+    if newest and in_tag(gh, newest, pull.sha):
         say("warning", f"#{pr} is already in tag {newest}; if its note is missing there, add it by hand")
         return
     versions = [track.version(t) for t in tags]
-    need = next_version(track, versions[-1] if versions else None, title)
+    need = next_version(track, versions[-1] if versions else None, pull.title)
     # A draft that belongs to a pushed tag is about to be published without this PR, so only the others count.
     collecting = {v: r for r in releases if r.draft and (v := track.version(r.tag)) and owner(v, versions) is None}
     if not collecting:
@@ -593,11 +636,17 @@ def main(argv: list[str]) -> None:
     env = os.environ
     match argv:
         case ["prompt"]:
-            tracks, pr, paths, output = parse_tracks(env["TRACKS"]), int(env["PR_NUMBER"]), None, ""
-            if env["TRACK_PATHS"].strip():
+            gh, tracks, paths = GitHub(env["GH_REPO"]), parse_tracks(env["TRACKS"]), None
+            pr = int(env["PR_NUMBER"] or 0) or gh.pull_merged_as(env["SHA"])  # a push does not name the PR
+            output = f"pr={pr}\n" if pr else ""
+            if not pr:
+                say("notice", f"{env['SHA'][:7]} is not the merge of a PR, so there is no release note to write")
+                tracks = []
+            elif env["TRACK_PATHS"].strip():
                 paths = parse_track_paths(env["TRACK_PATHS"], tracks)
-                tracks = choose_tracks(GitHub(env["GH_REPO"]), pr, paths, tracks)
-                output = f"tracks={' '.join(t.start for t in tracks) or NO_TRACK}\n"
+                tracks = choose_tracks(gh, pr, paths, tracks)
+            if paths or not pr:
+                output += f"tracks={' '.join(t.start for t in tracks) or NO_TRACK}\n"
             if tracks:
                 end = f"end-{uuid.uuid4()}"
                 output += f"text<<{end}\n{prompt(pr, tracks, env['TRACK_GUIDE'], paths)}\n{end}\n"
@@ -610,7 +659,8 @@ def main(argv: list[str]) -> None:
             entries = parse_entries(env["ENTRY"], tracks, pr)
             if by_path and (missing := [t.prefix for t in tracks if t not in entries]):
                 raise Stop(f"{ENTRY_FILE}: #{pr} changes files of {missing}, but there is no entry for it")
-            draft(GitHub(env["GH_REPO"]), pr, env["PR_TITLE"], env["MERGE_SHA"], tracks, entries)
+            gh = GitHub(env["GH_REPO"])
+            draft(gh, pr, gh.pull(pr), tracks, entries)
         case ["publish"]:
             files = files_in(env["ASSETS"]) if env["ASSETS"] else []
             publish(GitHub(env["GH_REPO"]), env["TAG"], env["LATEST"] == "true", env["GENERATE_NOTES"] == "true", files)
