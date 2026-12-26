@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 CATEGORIES = ["New Features", "Bug Fixes", "Refactoring", "Performance", "Testing", "Documentation", "Maintenance"]
 ENTRY_FILE = "release-entry.md"
 PR_FILE, DIFF_FILE = ".release-notes/pr.md", ".release-notes/pr.diff"  # written by draft.yml before Claude starts
+NO_TRACK = "none"  # in track-paths, and as the choice draft.yml compares with. No first tag looks like it.
 Version = tuple[int, ...]
 
 
@@ -82,6 +83,43 @@ def parse_tracks(text: str) -> list[Track]:
     if len({t.prefix for t in tracks}) < len(tracks):
         raise Stop("tracks: two tracks have the same prefix")
     return tracks
+
+
+def parse_track_paths(text: str, tracks: list[Track]) -> dict[str, Track | None]:
+    """One line per track, "<prefix>: <path> <path>". The line "none:" has the paths that get no notes on purpose."""
+    names: dict[str, Track | None] = {t.prefix: t for t in tracks} | {NO_TRACK: None}
+    paths: dict[str, Track | None] = {}
+    for line in filter(str.strip, text.splitlines()):
+        m = re.fullmatch(r"\s*(\S*):\s+(\S.*)", line)
+        if not m or m[1] not in names:
+            raise Stop(f"track-paths: {line.strip()!r} is not '<prefix>: <paths>' with a prefix of {list(names)}")
+        for word in m[2].split():
+            path = word.rstrip("/")
+            # Any other spelling, such as a//b, exists on disk but never equals the path of a file.
+            if path.startswith("/") or "*" in path or path != str(pathlib.PurePosixPath(path)):
+                raise Stop(f"track-paths: {word!r} is not a file or folder such as docs/, from the top of the repository")
+            if path in paths:
+                raise Stop(f"track-paths: {word!r} is there twice")
+            paths[path] = names[m[1]]
+    if without := [t.prefix for t in tracks if t not in paths.values()]:
+        raise Stop(f"track-paths: no path for {without}")
+    return paths
+
+
+def places(file: str) -> list[str]:
+    """a/b/c, a/b, a, and "." for every file."""
+    return [file, *map(str, pathlib.PurePosixPath(file).parents)]
+
+
+def tracks_of(files, paths: dict[str, Track | None], tracks: list[Track]) -> tuple[list[Track], list[str]]:
+    """The tracks the files belong to, and the files that no path covers. The longest path that fits a file decides."""
+    owners, unlisted = set(), []
+    for file in files:
+        if place := next((p for p in places(file) if p in paths), None):
+            owners.add(paths[place])
+        else:
+            unlisted.append(file)
+    return [t for t in tracks if t in owners], unlisted
 
 
 def owner(version: Version, tag_versions) -> Version | None:
@@ -145,12 +183,12 @@ def parse_entry(lines: list[str], pr: int) -> Entry:
 
 def noted_prs(body: str) -> list[int]:
     """The PRs whose entries are in the body: the reference that ends a top-level list line."""
-    return [int(m[1]) for line in body.splitlines() if (m := re.fullmatch(r"- .*\(#(\d+)\)\s*", line))]
+    return [int(m[1]) for line in body.split("\n") if (m := re.fullmatch(r"- .*\(#(\d+)\)\s*", line))]
 
 
 def referenced_prs(body: str) -> list[int]:
     """Every PR a top-level list line gives in parentheses, however a person has rewritten it: (#1, #50), (#50)."""
-    items = [line for line in body.splitlines() if re.match(r"[-*+] ", line)]
+    items = [line for line in body.split("\n") if re.match(r"[-*+] ", line)]
     return sorted({int(n) for line in items for group in re.findall(r"\(([^()]*)\)", line) for n in re.findall(r"#(\d+)", group)})
 
 
@@ -245,7 +283,9 @@ class GitHub:
 
     def _list(self, path: str, jq: str) -> list[str]:
         # --paginate: a page is at most 100 items, and a draft or a tag past the first page must not look missing.
-        return self._gh("api", "--paginate", f"repos/{self.repo}/{path}?per_page=100", "-q", jq).splitlines()
+        # Not splitlines(): it also splits at characters such as U+2028, which a release body or a file name can have.
+        rows = self._gh("api", "--paginate", f"repos/{self.repo}/{path}?per_page=100", "-q", jq).split("\n")
+        return [row for row in rows if row]
 
     def tags(self) -> list[str]:
         return self._list("tags", ".[].name")
@@ -253,6 +293,11 @@ class GitHub:
     def releases(self) -> list[Release]:
         rows = self._list("releases", ".[] | {id, tag: .tag_name, draft, body} | tojson")
         return [Release(**{**row, "body": row["body"] or ""}) for row in map(json.loads, rows)]
+
+    def changed_files(self, pr: int) -> list[list[str]]:
+        """The path of each file in the PR, and its old path when it was moved."""
+        jq = '.[] | [.filename, (select(.status == "renamed") | .previous_filename)] | tojson'
+        return list(map(json.loads, self._list(f"pulls/{pr}/files", jq)))
 
     def compare(self, base: str, head: str) -> str:
         return self._gh("api", f"repos/{self.repo}/compare/{urllib.parse.quote(base, safe='')}...{head}", "-q", ".status").strip()
@@ -306,6 +351,35 @@ def next_version(track: Track, newest: Version | None, title: str) -> Version:
     if track.parts == 3 and re.match(r"feat(\(.*\))?!?:", title):
         return (newest[0], newest[1] + 1, 0)
     return (*newest[:-1], newest[-1] + 1)
+
+
+def choose_tracks(gh, pr: int, paths: dict[str, Track | None], tracks: list[Track]) -> list[Track]:
+    """The tracks of the PR's files. Empty only when every file GitHub lists is in a path that gets no notes on purpose."""
+    rows = gh.changed_files(pr)
+    if not rows:
+        raise Stop(f"GitHub lists no changed files for #{pr}")
+    files = [file for row in rows for file in row]
+    chosen, unlisted = tracks_of(files, paths, tracks)
+    if len(rows) >= 3000:
+        message = f"GitHub lists the first 3000 files of #{pr} only"
+        if not chosen:
+            raise Stop(f"{message}, so whether it belongs to a track is not known. Add its entry by hand if it does.")
+        say("warning", f"{message}; check that no track is missing")
+    # The current directory is the caller's checkout. A misspelled path would leave its files to a shorter one, unseen.
+    here = {place for file in files for place in places(file)}
+    if absent := [path for path in paths if path not in here and not pathlib.Path(path).exists()]:
+        say("warning", f"track-paths lists what is not in the repository: {absent}. If a name is wrong, its files are "
+                       "counted elsewhere or not at all")
+    if unlisted:
+        more = f" and {len(unlisted) - 5} more" if len(unlisted) > 5 else ""
+        message = f"track-paths does not say where these files of #{pr} belong: {', '.join(unlisted[:5])}{more}. " \
+                  f"Add them to a track, or to '{NO_TRACK}:' when they get no notes."
+        if not chosen:
+            raise Stop(f"{message} A re-run still uses the old list, so add this PR's entry to its draft by hand.")
+        say("warning", message)
+    if not chosen:
+        say("notice", f"#{pr} gets no release note: it only changes paths listed under '{NO_TRACK}:'")
+    return chosen
 
 
 def draft(gh, pr: int, title: str, sha: str, tracks: list[Track], entries: dict[Track, Entry]) -> None:
@@ -437,12 +511,13 @@ def own_draft(track: Track, tag: str, tags: list[str], releases: list[Release]) 
 # --- What the Claude job is told ---
 
 
-def prompt(pr: int, tracks: list[Track], guide: str) -> str:
+def prompt(pr: int, tracks: list[Track], guide: str, paths: dict[str, Track | None] | None = None) -> str:
+    """With paths, the tracks are the chosen ones and Claude writes an entry for each. Without, Claude chooses."""
     several = len(tracks) > 1
-    if several and not guide.strip():
-        raise Stop("track-guide: with several tracks, say how to choose the tracks of a PR")
+    if several and not paths and not guide.strip():
+        raise Stop("track-guide: with several tracks, say how to choose the tracks of a PR, or set track-paths")
     names = ", ".join(f"`{t.prefix}`" for t in tracks)
-    track_line = f"TRACK: <one of: {names.replace('`', '')}>\n" if several else ""
+    track_line = f"TRACK: <one of: {names.replace('`', '')}>\n" if several or paths else ""
     how_many = f"""
 ## Release tracks
 
@@ -451,6 +526,22 @@ starting with its own TRACK line and describing only that track's side of the ch
 
 {guide.strip()}
 """ if several else ""
+    if paths:
+        def side(track: Track) -> str:
+            own = [path for path, its in paths.items() if its == track]
+            return f"- `{track.prefix}`: " + ", ".join("all other files" if path == "." else path for path in own)
+
+        sides = "\n".join(map(side, tracks))
+        how_many = f"""
+## Release tracks
+
+Write exactly one entry for each release track below, each starting with its own TRACK line and describing only that
+track's side of the change. After each track are the files and folders that belong to it:
+
+{sides}
+
+{guide.strip()}
+"""
     return f"""PR #{pr} has been merged. Write its release note entry.
 
 1. Read `{PR_FILE}` (title, description and changed files) to understand the PR.
@@ -502,13 +593,23 @@ def main(argv: list[str]) -> None:
     env = os.environ
     match argv:
         case ["prompt"]:
-            text = prompt(int(env["PR_NUMBER"]), parse_tracks(env["TRACKS"]), env.get("TRACK_GUIDE", ""))
-            end = f"end-{uuid.uuid4()}"
+            tracks, pr, paths, output = parse_tracks(env["TRACKS"]), int(env["PR_NUMBER"]), None, ""
+            if env["TRACK_PATHS"].strip():
+                paths = parse_track_paths(env["TRACK_PATHS"], tracks)
+                tracks = choose_tracks(GitHub(env["GH_REPO"]), pr, paths, tracks)
+                output = f"tracks={' '.join(t.start for t in tracks) or NO_TRACK}\n"
+            if tracks:
+                end = f"end-{uuid.uuid4()}"
+                output += f"text<<{end}\n{prompt(pr, tracks, env['TRACK_GUIDE'], paths)}\n{end}\n"
             with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-                f.write(f"text<<{end}\n{text}\n{end}\n")
+                f.write(output)
         case ["draft"]:
-            tracks, pr = parse_tracks(env["TRACKS"]), int(env["PR_NUMBER"])
+            by_path = env["TRACK_PATHS"].strip()
+            # The choice of the prompt command, in the form of TRACKS: one that got lost on the way is an error here.
+            tracks, pr = parse_tracks(env["PR_TRACKS"] if by_path else env["TRACKS"]), int(env["PR_NUMBER"])
             entries = parse_entries(env["ENTRY"], tracks, pr)
+            if by_path and (missing := [t.prefix for t in tracks if t not in entries]):
+                raise Stop(f"{ENTRY_FILE}: #{pr} changes files of {missing}, but there is no entry for it")
             draft(GitHub(env["GH_REPO"]), pr, env["PR_TITLE"], env["MERGE_SHA"], tracks, entries)
         case ["publish"]:
             files = files_in(env["ASSETS"]) if env["ASSETS"] else []

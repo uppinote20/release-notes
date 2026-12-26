@@ -98,6 +98,32 @@ Give each product its own tag prefix, and tell Claude how to choose:
         - A PR that changes both gets one entry in each.
 ```
 
+#### When the folders decide
+
+If each product has its own folders, list them, and Claude no longer chooses:
+
+```yaml
+    uses: uppinote20/release-notes/.github/workflows/draft.yml@v1
+    with:
+      tracks: shop/v1.0.0 admin/v1.0.0
+      track-paths: |
+        shop/v: shop/
+        admin/v: admin/ store/admin/
+        none: core/ docs/ store/ .github/ .gitignore
+```
+
+- Each track a changed file belongs to must get an entry, and no other track may. A moved file counts in both places.
+- A PR that only changes paths under `none` gets no notes: Claude does not run, and the run says so. An entry that is
+  empty or missing is still an error, so a failed Claude job never looks like such a PR.
+- A path that is on no line, such as the folder of a new product, is an error when nothing else in the PR has a track,
+  and a warning otherwise. A re-run keeps the old list, so add that PR's entry by hand.
+- Write files and folders from the top of the repository, without globs; a name with a space in it cannot be written.
+  The longest one that fits decides, and `.` is every other file. One that does not exist gives a warning.
+
+`track-guide` is optional then: use it for advice such as "mention a change in core/ only if users of the app notice it".
+
+#### Publishing
+
 Call `publish.yml` from one workflow per prefix. For the product that should not become the repository's "Latest"
 release, set `latest: false` (GitHub still shows it as latest while it is the repository's only release); with `generate-notes: false` a tag without a draft fails instead of getting notes
 that list the other product's PRs.

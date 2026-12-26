@@ -19,7 +19,15 @@ on:
         type: string
         default: v0.1.0
       track-guide:
-        description: How to choose the tracks a PR belongs to. Required with more than one track.
+        description: >-
+          How to choose the tracks a PR belongs to. Required with more than one track, unless track-paths chooses: then
+          it is extra advice for writing the entries.
+        type: string
+        default: ""
+      track-paths:
+        description: >-
+          Lets the changed files choose the tracks instead of Claude. One line per track, "<prefix>: <paths>", and a line
+          "none: <paths>" for the paths that get no notes: see "When the folders decide" in the README.
         type: string
         default: ""
     secrets:
@@ -37,6 +45,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      tracks: ${{ steps.prompt.outputs.tracks }} # with track-paths: the first tags of the chosen tracks, or "none"
       entry: ${{ steps.entry.outputs.entry }}
     steps:
       - name: Checkout the caller's repository
@@ -53,31 +62,38 @@ jobs:
           path: .release-notes
           persist-credentials: false
 
-      - name: Write the instructions
+      - name: Choose the tracks and write the instructions
         id: prompt
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           TRACKS: ${{ inputs.tracks }}
+          TRACK_PATHS: ${{ inputs.track-paths }}
           TRACK_GUIDE: ${{ inputs.track-guide }}
         run: python3 -I .release-notes/release_notes.py prompt
 
       # In place of the scripts, so Claude sees the caller's files and these two only.
       - name: Fetch the PR for Claude to read
+        if: steps.prompt.outputs.tracks != 'none'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           rm -rf .release-notes release-entry.md && mkdir .release-notes # only an entry written now may be handed over
-          gh pr view "$PR_NUMBER" --json title,body,files -q '
-            "# \(.title)\n\n\(.body)\n\n## Changed files\n" + ([.files[] | "\(.path) (+\(.additions) -\(.deletions))"] | join("\n"))
-          ' > .release-notes/pr.md
+          {
+            gh pr view "$PR_NUMBER" --json title,body -q '"# \(.title)\n\n\(.body)\n\n## Changed files"'
+            # Not from gh pr view, which stops at 100 files.
+            gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files?per_page=100" -q '.[] | "\(.filename) (+\(.additions) -\(.deletions))"'
+          } > .release-notes/pr.md
           if ! gh pr diff "$PR_NUMBER" > .release-notes/pr.diff; then # GitHub refuses very large diffs
             echo "::warning::no diff for #$PR_NUMBER; the entry is written from its description and file list"
             echo "The diff is not available. Go by pr.md and the files in the repository." > .release-notes/pr.diff
           fi
 
       - name: Write release note entry
+        if: steps.prompt.outputs.tracks != 'none'
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -97,12 +113,15 @@ jobs:
       # download one from a public repository. GitHub also drops an output that holds one of the run's secrets.
       - name: Hand the entry over
         id: entry
+        if: steps.prompt.outputs.tracks != 'none'
         run: |
           end="end-$(openssl rand -hex 16)"
           { echo "entry<<$end"; head -c 20000 release-entry.md; echo; echo "$end"; } >> "$GITHUB_OUTPUT"
 
   publish:
     needs: notes
+    # "none" is said by the step that read the file list, before Claude. A choice that is missing does not count as it.
+    if: needs.notes.outputs.tracks != 'none'
     runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 5
     # This job reads the draft body, adds one entry and writes the whole body back, so it shares one queue with
@@ -130,5 +149,7 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
           MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           TRACKS: ${{ inputs.tracks }}
+          TRACK_PATHS: ${{ inputs.track-paths }}
+          PR_TRACKS: ${{ needs.notes.outputs.tracks }}
           ENTRY: ${{ needs.notes.outputs.entry }}
         run: python3 -I .release-notes/release_notes.py draft
