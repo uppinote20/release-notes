@@ -105,12 +105,16 @@ def parse_track_paths(text: str, tracks: list[Track]) -> dict[str, Track | None]
     return paths
 
 
+def places(file: str) -> list[str]:
+    """a/b/c, a/b, a, and "." for every file."""
+    return [file, *map(str, pathlib.PurePosixPath(file).parents)]
+
+
 def tracks_of(files, paths: dict[str, Track | None], tracks: list[Track]) -> tuple[list[Track], list[str]]:
     """The tracks the files belong to, and the files that no path covers. The longest path that fits a file decides."""
     owners, unlisted = set(), []
     for file in files:
-        places = map(str, [file, *pathlib.PurePosixPath(file).parents])  # a/b/c, a/b, a, and "." for every file
-        if place := next((p for p in places if p in paths), None):
+        if place := next((p for p in places(file) if p in paths), None):
             owners.add(paths[place])
         else:
             unlisted.append(file)
@@ -278,7 +282,9 @@ class GitHub:
 
     def _list(self, path: str, jq: str) -> list[str]:
         # --paginate: a page is at most 100 items, and a draft or a tag past the first page must not look missing.
-        return self._gh("api", "--paginate", f"repos/{self.repo}/{path}?per_page=100", "-q", jq).splitlines()
+        # Not splitlines(): it also splits at characters such as U+2028, which a release body or a file name can have.
+        rows = self._gh("api", "--paginate", f"repos/{self.repo}/{path}?per_page=100", "-q", jq).split("\n")
+        return [row for row in rows if row]
 
     def tags(self) -> list[str]:
         return self._list("tags", ".[].name")
@@ -289,7 +295,8 @@ class GitHub:
 
     def changed_files(self, pr: int) -> list[list[str]]:
         """The path of each file in the PR, and its old path when it was moved."""
-        return list(map(json.loads, self._list(f"pulls/{pr}/files", ".[] | [.filename, (.previous_filename // empty)] | tojson")))
+        jq = '.[] | [.filename, (select(.status == "renamed") | .previous_filename)] | tojson'
+        return list(map(json.loads, self._list(f"pulls/{pr}/files", jq)))
 
     def compare(self, base: str, head: str) -> str:
         return self._gh("api", f"repos/{self.repo}/compare/{urllib.parse.quote(base, safe='')}...{head}", "-q", ".status").strip()
@@ -347,12 +354,21 @@ def next_version(track: Track, newest: Version | None, title: str) -> Version:
 
 def choose_tracks(gh, pr: int, paths: dict[str, Track | None], tracks: list[Track]) -> list[Track]:
     """The tracks of the PR's files. Empty only when every file GitHub lists is in a path that gets no notes on purpose."""
-    files = gh.changed_files(pr)
-    if not files:
+    rows = gh.changed_files(pr)
+    if not rows:
         raise Stop(f"GitHub lists no changed files for #{pr}")
-    if len(files) >= 3000:
-        say("warning", f"GitHub lists the first 3000 files of #{pr} only; check that no track is missing")
-    chosen, unlisted = tracks_of([path for file in files for path in file], paths, tracks)
+    files = [file for row in rows for file in row]
+    chosen, unlisted = tracks_of(files, paths, tracks)
+    if len(rows) >= 3000:
+        message = f"GitHub lists the first 3000 files of #{pr} only"
+        if not chosen:
+            raise Stop(f"{message}, so whether it belongs to a track is not known. Add its entry by hand if it does.")
+        say("warning", f"{message}; check that no track is missing")
+    # The current directory is the caller's checkout. A misspelled path would leave its files to a shorter one, unseen.
+    here = {place for file in files for place in places(file)}
+    if absent := [path for path in paths if path not in here and not pathlib.Path(path).exists()]:
+        say("warning", f"track-paths lists what is not in the repository: {absent}. If a name is wrong, its files are "
+                       "counted elsewhere or not at all")
     if unlisted:
         more = f" and {len(unlisted) - 5} more" if len(unlisted) > 5 else ""
         message = f"track-paths does not say where these files of #{pr} belong: {', '.join(unlisted[:5])}{more}. " \

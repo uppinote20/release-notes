@@ -126,8 +126,8 @@ class Tracks(unittest.TestCase):
         self.assertIsNone(rn.owner((2, 0, 2), tags))
 
 
-APPS = rn.parse_tracks("sun/v1.0.0 log/v1.0.0")
-APP_PATHS = "sun/v: sun/\nlog/v: log/ store/log\n\nnone: core/ docs store/ .gitignore\n"
+APPS = rn.parse_tracks("sun/v1.0.0 lab/v1.0.0")
+APP_PATHS = "sun/v: sun/\nlab/v: lab/ store/lab\n\nnone: core/ docs store/ .gitignore\n"
 
 
 class TrackPaths(unittest.TestCase):
@@ -138,7 +138,7 @@ class TrackPaths(unittest.TestCase):
     def test_the_files_choose_the_tracks(self):
         for files, want in {
             ("sun/a", "core/b"): (["sun/v"], []),
-            ("log/a", "sun/a", "sun/b"): (["sun/v", "log/v"], []),
+            ("lab/a", "sun/a", "sun/b"): (["sun/v", "lab/v"], []),
             ("core/a/b", "docs/c", ".gitignore"): ([], []),
             ("door/a", "sunny/a", ".gitignore/x", "README.md"): ([], ["door/a", "sunny/a", "README.md"]),
             ("sun/a", "door/a"): (["sun/v"], ["door/a"]),
@@ -146,8 +146,8 @@ class TrackPaths(unittest.TestCase):
             self.assertEqual(self.tracks_of(*files), want, files)
 
     def test_the_longest_path_decides(self):
-        self.assertEqual(self.tracks_of("store/log/icon.png"), (["log/v"], []))
-        self.assertEqual(self.tracks_of("store/logo.png"), ([], []))
+        self.assertEqual(self.tracks_of("store/lab/icon.png"), (["lab/v"], []))
+        self.assertEqual(self.tracks_of("store/labo.png"), ([], []))
 
     def test_a_dot_is_every_other_file(self):
         text = "v: .\nmobile-v: mobile/"
@@ -155,7 +155,7 @@ class TrackPaths(unittest.TestCase):
         self.assertEqual(self.tracks_of("mobile/a", text=text, tracks=TWO), (["mobile-v"], []))
 
     def test_a_bad_list_stops(self):
-        good = "sun/v: sun/\nlog/v: log/\n"
+        good = "sun/v: sun/\nlab/v: lab/\n"
         for name, text in {
             "a track without a path": "sun/v: sun/", "an unknown track": good + "door/v: door/", "no path": good + "none:",
             "not a line of the list": good + "docs/", "a path twice": good + "none: docs/ docs", "a path in two lines": good + "none: sun/",
@@ -632,11 +632,11 @@ class Prompt(unittest.TestCase):
     def test_tracks_chosen_by_path_are_not_claudes_choice(self):
         paths = rn.parse_track_paths(APP_PATHS, APPS)
         text = rn.prompt(12, APPS[1:], "Name the screen.", paths)
-        for want in ("TRACK: <one of: log/v>", "- `log/v`: log, store/log\n", "Name the screen."):
+        for want in ("TRACK: <one of: lab/v>", "- `lab/v`: lab, store/lab\n", "Name the screen."):
             self.assertIn(want, text)
         self.assertNotIn("sun/v", text)
         self.assertNotIn("How to choose", text)
-        self.assertIn("- `sun/v`: sun\n- `log/v`: log, store/log\n", rn.prompt(12, APPS, "", paths))
+        self.assertIn("- `sun/v`: sun\n- `lab/v`: lab, store/lab\n", rn.prompt(12, APPS, "", paths))
         self.assertIn("- `v`: all other files\n", rn.prompt(12, TWO, "", rn.parse_track_paths("v: .\nmobile-v: mobile/", TWO)))
 
     def test_an_entry_written_as_told_is_accepted(self):
@@ -660,7 +660,7 @@ elif "/pulls/" in path:
     if path.endswith("/404"): print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
     print("" if path.endswith("/9") else "sha" + path.rpartition("/")[2])
 elif "releases?" in path:
-    if not os.environ.get("FAKE_NO_DRAFT"): print(json.dumps({"id": 5, "tag": os.environ.get("FAKE_DRAFT_TAG", "v1.2.4"), "draft": True, "body": os.environ.get("FAKE_BODY")}))
+    if not os.environ.get("FAKE_NO_DRAFT"): print(json.dumps({"id": 5, "tag": os.environ.get("FAKE_DRAFT_TAG", "v1.2.4"), "draft": True, "body": os.environ.get("FAKE_BODY")}, ensure_ascii=not os.environ.get("FAKE_RAW")))
     print(json.dumps({"id": 4, "tag": "v1.2.3", "draft": False, "body": "x"}))
 """
 
@@ -705,6 +705,14 @@ class CommandLine(unittest.TestCase):
         args, payload = log[-1]
         self.assertEqual(args[:4], ["api", "-X", "PATCH", "repos/o/r/releases/5"])
         self.assertEqual((payload.keys(), payload["tag_name"]), ({"body", "tag_name"}, "v1.2.5"))
+
+    def test_claude_may_leave_out_a_track_when_it_chooses(self):
+        _, log = self.run_cli("draft", ENTRY=entry(track="mobile-v"), **{**self.PR, "TRACKS": "v0.1.0 mobile-v1.0.0"})
+        self.assertEqual([p["tag_name"] for _, p in log if p], ["mobile-v1.0.0"])
+
+    def test_a_body_with_odd_line_breaks_is_read(self):
+        _, log = self.run_cli("draft", ENTRY=entry(), FAKE_DRAFT_TAG="v1.2.5", FAKE_BODY="- a\u2028b (#5)", FAKE_RAW="1", **self.PR)
+        self.assertIn("- a\u2028b (#5)", log[-1][1]["body"])
 
     def test_draft_stops_on_a_bad_or_empty_entry_before_any_call(self):
         for text in ("", "CATEGORY: Bug Fixes\n::error::x"):  # GitHub empties an output that holds a secret
@@ -782,24 +790,26 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(first, f"text<<{last}")
         self.assertIn("(#7)", "\n".join(body))
 
-    BY_PATH = {"PR_NUMBER": "7", "TRACKS": "sun/v1.0.0 log/v1.0.0", "TRACK_PATHS": APP_PATHS, "TRACK_GUIDE": ""}
+    BY_PATH = {"PR_NUMBER": "7", "TRACKS": "sun/v1.0.0 lab/v1.0.0", "TRACK_PATHS": APP_PATHS, "TRACK_GUIDE": ""}
 
     def choose(self, *files, rc=0, **env):
         """What the prompt command prints, and the step outputs it leaves."""
         out = self.dir / "out"
         out.write_text("")
-        rows = "\n".join(json.dumps([f] if isinstance(f, str) else f) for f in files)
+        for folder in ("sun", "lab", "store/lab", "core", "docs", ".gitignore"):  # the checkout: all that APP_PATHS lists
+            (self.dir / folder).mkdir(parents=True, exist_ok=True)
+        rows = "\n".join(json.dumps([f] if isinstance(f, str) else f, ensure_ascii=False) for f in files)
         printed, log = self.run_cli("prompt", rc=rc, FAKE_FILES=rows, GITHUB_OUTPUT=str(out), **{**self.BY_PATH, **env})
         return printed, out.read_text(), log
 
     def test_the_paths_choose_the_tracks(self):
-        printed, out, log = self.choose("log/a", "core/b")
+        printed, out, log = self.choose("lab/a", "core/b")
         self.assertEqual(printed, "")
-        self.assertTrue(out.startswith("tracks=log/v1.0.0\ntext<<"))
+        self.assertTrue(out.startswith("tracks=lab/v1.0.0\ntext<<"))
         self.assertNotIn("sun/v", out)
         self.assertEqual([a for a, _ in log], [["api", "--paginate", "repos/o/r/pulls/7/files?per_page=100", "-q",
-                                                ".[] | [.filename, (.previous_filename // empty)] | tojson"]])
-        self.assertTrue(self.choose("log/a", "sun/b")[1].startswith("tracks=sun/v1.0.0 log/v1.0.0\n"))
+                                                ".[] | [.filename, (select(.status == \"renamed\") | .previous_filename)] | tojson"]])
+        self.assertTrue(self.choose("lab/a", "sun/b")[1].startswith("tracks=sun/v1.0.0 lab/v1.0.0\n"))
         self.assertTrue(self.choose(["core/a", "sun/a"])[1].startswith("tracks=sun/v1.0.0\n"), "a file moved out of sun/")
 
     def test_no_track_is_stated_and_never_assumed(self):
@@ -820,6 +830,23 @@ class CommandLine(unittest.TestCase):
     def test_a_pr_with_more_files_than_github_lists_is_pointed_out(self):
         printed, _, _ = self.choose(*(f"sun/{n}" for n in range(3000)))
         self.assertRegex(printed, "^::warning::.*3000")
+        printed, out, _ = self.choose(*(f"docs/{n}" for n in range(3000)), rc=1)  # the rest may belong to a track
+        self.assertRegex(printed, "^::error::.*3000")
+        self.assertEqual(out, "")
+
+    def test_a_listed_path_that_does_not_exist_is_pointed_out(self):
+        typo = APP_PATHS.replace("store/lab", "store/lba")
+        printed, out, _ = self.choose("store/lab/a", "sun/a", TRACK_PATHS=typo)
+        self.assertRegex(printed, r"^::warning::.*\['store/lba'\]")
+        self.assertTrue(out.startswith("tracks=sun/v1.0.0\n"))
+        printed, _, _ = self.choose("store/lba/a", TRACK_PATHS=typo)  # gone from the checkout: this PR deleted it
+        self.assertEqual(printed, "")
+
+    def test_odd_file_names(self):
+        printed, _, _ = self.choose("sun/a", "x\n::error::y%0A")
+        self.assertEqual(len(printed.splitlines()), 1)
+        self.assertIn("x%0A::error::y%250A", printed)
+        self.assertTrue(self.choose("lab/a\u2028sun\x85b")[1].startswith("tracks=lab/v1.0.0\n"))
 
     def test_without_paths_nothing_is_asked_or_chosen(self):
         _, out, log = self.choose(TRACK_PATHS=" \n", TRACK_GUIDE="By folder.")
@@ -828,10 +855,10 @@ class CommandLine(unittest.TestCase):
 
     def test_an_entry_for_each_chosen_track_and_no_other(self):
         pr = {**self.PR, **self.BY_PATH}
-        both = {**pr, "PR_TRACKS": "sun/v1.0.0 log/v1.0.0"}
-        sun, log_ = entry(track="sun/v"), entry(track="log/v")
+        both = {**pr, "PR_TRACKS": "sun/v1.0.0 lab/v1.0.0"}
+        sun, log_ = entry(track="sun/v"), entry(track="lab/v")
         _, log = self.run_cli("draft", ENTRY=sun + log_, **both)
-        self.assertEqual([p["tag_name"] for _, p in log if p], ["sun/v1.0.0", "log/v1.0.0"])
+        self.assertEqual([p["tag_name"] for _, p in log if p], ["sun/v1.0.0", "lab/v1.0.0"])
         for name, text, env in (("one is missing", sun, both), ("not chosen", sun + log_, {**pr, "PR_TRACKS": "sun/v1.0.0"}),
                                 ("Claude wrote nothing", "", both), ("no choice arrived", sun, {**pr, "PR_TRACKS": ""}),
                                 ("nothing was chosen", sun, {**pr, "PR_TRACKS": "none"})):

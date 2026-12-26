@@ -1,10 +1,13 @@
 """Properties of the workflow files that a run would only show after the fact."""
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import shlex
+import subprocess
 import sys
+import tempfile
 import unittest
 
 import yaml
@@ -57,10 +60,34 @@ class Shared(unittest.TestCase):
         self.assertEqual(jobs["publish"]["if"], "needs.notes.outputs.tracks != 'none'")
         self.assertEqual(jobs["notes"]["outputs"]["tracks"], "${{ steps.prompt.outputs.tracks }}")
 
+    def test_what_the_steps_tell_the_script(self):
+        def env(job, command):
+            return next(s["env"] for s in FLOWS["draft"]["jobs"][job]["steps"] if command in s.get("run", ""))
+        given = {"TRACKS": "${{ inputs.tracks }}", "TRACK_PATHS": "${{ inputs.track-paths }}"}
+        self.assertLessEqual({**given, "TRACK_GUIDE": "${{ inputs.track-guide }}"}.items(), env("notes", "release_notes.py prompt").items())
+        self.assertLessEqual({**given, "PR_TRACKS": "${{ needs.notes.outputs.tracks }}", "ENTRY": "${{ needs.notes.outputs.entry }}"}.items(),
+                             env("publish", "release_notes.py draft").items())
+
     def test_claude_gets_the_whole_file_list(self):
         run = next(s["run"] for s in FLOWS["draft"]["jobs"]["notes"]["steps"] if "pr.md" in s.get("run", ""))
-        self.assertNotRegex(run, r"--json \S*files")  # gh stops at 100 files there
-        self.assertIn('gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files?per_page=100"', run)
+        gh = """#!/bin/sh
+        case "$*" in
+          "pr view 7 --json title,body -q "*) echo TITLE AND BODY ;;
+          "api --paginate repos/o/r/pulls/7/files?per_page=100 -q "*) [ -z "$FAIL" ] && echo EVERY FILE ;;
+          "pr diff 7") echo DIFF ;;
+          *) exit 9 ;;
+        esac"""  # gh pr view knows the files too, but stops at 100
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / "gh").write_text(gh)
+            (tmp / "gh").chmod(0o755)
+            (tmp / "step.sh").write_text(run)
+            for fail in ("", "1"):
+                env = {"PATH": f"{tmp}:{os.environ['PATH']}", "GH_REPO": "o/r", "PR_NUMBER": "7", "FAIL": fail}
+                done = subprocess.run(["bash", "-e", "step.sh"], cwd=tmp, env=env)
+                self.assertEqual(done.returncode != 0, bool(fail))
+                if not fail:
+                    self.assertEqual((tmp / ".release-notes/pr.md").read_text(), "TITLE AND BODY\nEVERY FILE\n")
 
     def test_the_claude_token_reaches_the_claude_step_only(self):
         self.assertEqual(FILES["draft"].count("secrets.CLAUDE_CODE_OAUTH_TOKEN"), 1)
@@ -108,6 +135,11 @@ class Everywhere(unittest.TestCase):
                 self.assertRegex(step["uses"], r"@[0-9a-f]{40}$", name)
                 if "checkout@" in step["uses"]:
                     self.assertIs(step["with"]["persist-credentials"], False, name)
+
+    def test_no_failure_is_passed_over(self):
+        for name in FILES:
+            self.assertNotIn("continue-on-error", FILES[name], name)
+            self.assertNotIn("|| true", FILES[name], name)
 
     def test_no_expression_is_pasted_into_a_script(self):
         for name, step in self.steps():

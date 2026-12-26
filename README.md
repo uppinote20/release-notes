@@ -117,8 +117,8 @@ If each product has its own folders, list them, and Claude no longer chooses:
   empty or missing is still an error, so a failed Claude job never looks like such a PR.
 - A path that is on no line, such as the folder of a new product, is an error when nothing else in the PR has a track,
   and a warning otherwise. A re-run keeps the old list, so add that PR's entry by hand.
-- Write files and folders from the top of the repository, without globs. The longest one that fits decides, and `.` is
-  every other file.
+- Write files and folders from the top of the repository, without globs; a name with a space in it cannot be written.
+  The longest one that fits decides, and `.` is every other file. One that does not exist gives a warning.
 
 `track-guide` is optional then: use it for advice such as "mention a change in core/ only if users of the app notice it".
 
